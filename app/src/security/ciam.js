@@ -8,10 +8,59 @@ const express = require('express');
 const crypto = require('crypto');
 const db = require('../db/postgres');
 const notifier = require('./notifier');
-const { ssoSessions, parseCookies, revokeUserSessions, ROLE_DEF } = require('./rbac');
+const { ssoSessions, parseCookies, revokeUserSessions, ROLE_DEF, isPrimaryAdminUser } = require('./rbac');
 const { createAuthRateLimiter } = require('./headers');
 
 const router = express.Router();
+
+const CIAM_FRAMEWORK_VERSION = '2.16.0';
+const CHALLENGE_MAX_AGE_MS = 24 * 3600 * 1000;
+
+function getChallengeSecret() {
+  return process.env.APP_MASTER_KEY || 'apex_windowasia_iso27001_master_key_2026';
+}
+
+function createLoginChallenge(minElapsedMs = 350) {
+  const tsMs = Date.now();
+  const nonce = crypto.randomBytes(8).toString('hex');
+  const sig = crypto
+    .createHmac('sha256', getChallengeSecret())
+    .update(`${tsMs}.${nonce}`)
+    .digest('hex');
+  return {
+    challenge_token: `${tsMs}.${nonce}.${sig}`,
+    server_ts_ms: tsMs,
+    min_elapsed_ms: minElapsedMs,
+    framework_version: CIAM_FRAMEWORK_VERSION
+  };
+}
+
+function verifyLoginChallenge(token, minElapsedMs = 350) {
+  const parts = String(token || '').split('.');
+  if (parts.length !== 3) {
+    return { ok: false, deltaMs: null, reason: 'INVALID_SIGNATURE' };
+  }
+  const [tsStr, nonce, sig] = parts;
+  const tsMs = Number(tsStr);
+  if (!Number.isFinite(tsMs) || !nonce || !sig) {
+    return { ok: false, deltaMs: null, reason: 'INVALID_SIGNATURE' };
+  }
+  const expected = crypto
+    .createHmac('sha256', getChallengeSecret())
+    .update(`${tsStr}.${nonce}`)
+    .digest('hex');
+  if (!safeCompare(sig, expected)) {
+    return { ok: false, deltaMs: null, reason: 'INVALID_SIGNATURE' };
+  }
+  const deltaMs = Date.now() - tsMs;
+  if (deltaMs < minElapsedMs) {
+    return { ok: false, deltaMs, reason: 'TOO_FAST' };
+  }
+  if (deltaMs > CHALLENGE_MAX_AGE_MS) {
+    return { ok: false, deltaMs, reason: 'EXPIRED_CHALLENGE' };
+  }
+  return { ok: true, deltaMs, reason: 'OK' };
+}
 
 // Store temporary PKCE challenges in memory (state -> { codeVerifier, createdAt, returnTo })
 const pkceStore = new Map();
@@ -186,7 +235,7 @@ function isExternalAccount(userRecord) {
 }
 
 function isAdManagedAccount(userRecord) {
-  if (!userRecord || userRecord.id === 'U01') return false;
+  if (!userRecord || isPrimaryAdminUser(userRecord)) return false;
   if (isExternalAccount(userRecord)) return false;
   return userRecord.use_ad_auth === true || userRecord.use_ad_auth === undefined;
 }
@@ -224,6 +273,7 @@ async function issueUserSession(
     email: userRecord.email || `${String(userRecord.id).toLowerCase()}@windowasia.co.th`,
     authMethod,
     authenticatedAt: nowIso,
+    lastActivityAt: Date.now(),
     expiresAt: Date.now() + maxAgeSeconds * 1000,
     mustChangePassword: Boolean(mustChangePassword)
   };
@@ -246,8 +296,16 @@ async function issueUserSession(
 }
 
 async function checkBotDefenseGuards(req, res, { targetResource = '/api/auth/login', checkTiming = true } = {}) {
-  const { identifier, corporate_fax, security_honey, form_render_ts } = req.body || {};
-  const cleanId = String(identifier || '').trim().toLowerCase();
+  const {
+    username,
+    identifier,
+    corporate_fax,
+    security_honey,
+    login_challenge,
+    client_elapsed_ms,
+    form_render_ts
+  } = req.body || {};
+  const cleanId = String(username || identifier || '').trim().toLowerCase();
   const clientIp = getClientIp(req);
 
   if (corporate_fax || security_honey) {
@@ -269,33 +327,97 @@ async function checkBotDefenseGuards(req, res, { targetResource = '/api/auth/log
     return false;
   }
 
-  if (checkTiming && form_render_ts !== undefined && form_render_ts !== null && form_render_ts !== '') {
-    const ts = Number(form_render_ts);
-    if (!isNaN(ts)) {
-      const deltaMs = Date.now() - ts;
-      if (deltaMs < 400 || deltaMs < -10000) {
+  if (checkTiming) {
+    if (login_challenge) {
+      const check = verifyLoginChallenge(login_challenge, 350);
+      if (!check.ok) {
         await db.insertAuditLog({
           eventCode: 'BOT_TIMING_VIOLATION',
           actorEmail: cleanId || 'unknown',
           ipAddress: clientIp,
           targetResource,
           details: {
-            delta_ms: deltaMs,
-            reason: deltaMs < 400 ? 'submission_too_fast' : 'timestamp_in_future'
+            reason: check.reason,
+            delta_ms: check.deltaMs,
+            mode: 'hmac_login_challenge'
+          }
+        });
+        if (check.reason === 'EXPIRED_CHALLENGE' || check.reason === 'INVALID_SIGNATURE') {
+          if (typeof res.setHeader === 'function') {
+            res.setHeader('X-Challenge-Expired', '1');
+          }
+          res.status(400).json({
+            error: 'velocity_timing_violation',
+            code: 'BOT_TIMING_VIOLATION',
+            reason: check.reason,
+            message: 'หน้าเข้าสู่ระบบหมดอายุ กรุณารอสักครู่แล้วกดเข้าสู่ระบบใหม่อีกครั้ง'
+          });
+          return false;
+        }
+        res.status(400).json({
+          error: 'velocity_timing_violation',
+          code: 'BOT_TIMING_VIOLATION',
+          reason: check.reason,
+          message: 'ตรวจพบความเร็วการส่งข้อมูลผิดปกติของมนุษย์ (< 350ms)'
+        });
+        return false;
+      }
+    } else if (client_elapsed_ms !== undefined && client_elapsed_ms !== null && client_elapsed_ms !== '') {
+      const elapsed = Number(client_elapsed_ms);
+      if (!Number.isFinite(elapsed) || elapsed < 350) {
+        await db.insertAuditLog({
+          eventCode: 'BOT_TIMING_VIOLATION',
+          actorEmail: cleanId || 'unknown',
+          ipAddress: clientIp,
+          targetResource,
+          details: {
+            delta_ms: elapsed,
+            reason: 'monotonic_submission_too_fast',
+            mode: 'client_elapsed_ms'
           }
         });
         res.status(400).json({
           error: 'velocity_timing_violation',
           code: 'BOT_TIMING_VIOLATION',
-          message: 'ตรวจพบความเร็วการส่งข้อมูลผิดปกติของมนุษย์ (< 400ms)'
+          message: 'ตรวจพบความเร็วการส่งข้อมูลผิดปกติของมนุษย์ (< 350ms)'
         });
         return false;
+      }
+    } else if (form_render_ts !== undefined && form_render_ts !== null && form_render_ts !== '') {
+      const ts = Number(form_render_ts);
+      if (!isNaN(ts)) {
+        const deltaMs = Date.now() - ts;
+        if (deltaMs < 400 || deltaMs < -10000) {
+          await db.insertAuditLog({
+            eventCode: 'BOT_TIMING_VIOLATION',
+            actorEmail: cleanId || 'unknown',
+            ipAddress: clientIp,
+            targetResource,
+            details: {
+              delta_ms: deltaMs,
+              reason: deltaMs < 400 ? 'submission_too_fast' : 'timestamp_in_future',
+              mode: 'legacy_form_render_ts'
+            }
+          });
+          res.status(400).json({
+            error: 'velocity_timing_violation',
+            code: 'BOT_TIMING_VIOLATION',
+            message: 'ตรวจพบความเร็วการส่งข้อมูลผิดปกติของมนุษย์ (< 400ms)'
+          });
+          return false;
+        }
       }
     }
   }
 
   return true;
 }
+
+router.get('/api/v1/auth/login-challenge', (req, res) => {
+  res.setHeader('Cache-Control', 'no-store');
+  res.setHeader('X-CIAM-Framework-Version', CIAM_FRAMEWORK_VERSION);
+  res.json(createLoginChallenge(350));
+});
 
 // ============================================================================
 // GROUP A: Admin Settings API (Zero .env Dependency -> PostgreSQL system_settings)
@@ -323,11 +445,17 @@ router.get('/api/settings/ciam-sso', async (req, res) => {
       ciam_portal_url: s.ciam_portal_url || 'https://ciam.windowasia.com/portal',
       ciam_auto_provision_group: s.ciam_auto_provision_group || 'viewer',
       ciam_session_ttl_minutes: Number(s.ciam_session_ttl_minutes) || 480,
+      ciam_idle_timeout_minutes: Math.max(1, Number(s.ciam_idle_timeout_minutes) || 30),
+      ciam_idle_warning_seconds: Math.max(10, Number(s.ciam_idle_warning_seconds) || 60),
+      framework_version: CIAM_FRAMEWORK_VERSION,
       break_glass_enabled: s.break_glass_enabled === 'true',
       break_glass_url: s.break_glass_url || 'http://172.18.0.1:3100',
       ai_copilot_enabled: s.ai_copilot_enabled === 'true',
+      ai_provider: s.ai_provider || 'openai',
       ai_provider_url: s.ai_provider_url,
       ai_model_name: s.ai_model_name,
+      ai_system_prompt: s.ai_system_prompt || '',
+      ai_allow_mcp_tools: s.ai_allow_mcp_tools !== 'false',
       ai_api_key_masked: maskSecret(s.ai_api_key),
       has_ai_api_key: Boolean(s.ai_api_key),
       require_login: s.require_login !== 'false',
@@ -374,8 +502,10 @@ async function handleUpdateCiamSettings(req, res) {
       'ciam_portal_url',
       'ciam_auto_provision_group',
       'break_glass_url',
+      'ai_provider',
       'ai_provider_url',
       'ai_model_name',
+      'ai_system_prompt',
       'telegram_chat_id',
       'smtp_host',
       'smtp_port',
@@ -392,10 +522,23 @@ async function handleUpdateCiamSettings(req, res) {
         updates.ciam_session_ttl_minutes = String(ttl);
       }
     }
+    if (body.ciam_idle_timeout_minutes !== undefined) {
+      const idleMin = parseInt(body.ciam_idle_timeout_minutes, 10);
+      if (Number.isFinite(idleMin) && idleMin >= 1 && idleMin <= 1440) {
+        updates.ciam_idle_timeout_minutes = String(idleMin);
+      }
+    }
+    if (body.ciam_idle_warning_seconds !== undefined) {
+      const warnSec = parseInt(body.ciam_idle_warning_seconds, 10);
+      if (Number.isFinite(warnSec) && warnSec >= 10 && warnSec <= 300) {
+        updates.ciam_idle_warning_seconds = String(warnSec);
+      }
+    }
     const boolFields = [
       'ciam_enabled',
       'break_glass_enabled',
       'ai_copilot_enabled',
+      'ai_allow_mcp_tools',
       'require_login',
       'telegram_enabled',
       'telegram_notify_login',
@@ -503,21 +646,25 @@ router.post('/api/settings/notifications/test-email', async (req, res) => {
   }
 });
 
-router.post('/api/settings/ciam-sso/test', async (req, res) => {
+async function handleTestCiamConnection(req, res) {
   try {
     const s = await db.getSystemSettings();
     const targetIssuer = (req.body?.ciam_issuer_url || s.ciam_issuer_url || 'https://ciam.windowasia.com').replace(/\/+$/, '');
     const discoveryUrl = `${targetIssuer}/.well-known/openid-configuration`;
 
+    const startedAt = Date.now();
     const controller = new AbortController();
     const timer = setTimeout(() => controller.abort(), 5000);
     try {
       const resp = await fetch(discoveryUrl, { signal: controller.signal });
       clearTimeout(timer);
+      const latencyMs = Date.now() - startedAt;
       if (resp.ok) {
         const meta = await resp.json();
         return res.json({
           status: 'ok',
+          connected: true,
+          latency_ms: latencyMs,
           discovery_url: discoveryUrl,
           issuer: meta.issuer,
           authorization_endpoint: meta.authorization_endpoint,
@@ -527,6 +674,7 @@ router.post('/api/settings/ciam-sso/test', async (req, res) => {
       }
       return res.json({
         status: 'warning',
+        latency_ms: latencyMs,
         discovery_url: discoveryUrl,
         http_status: resp.status,
         message: `เชื่อมต่อเซิร์ฟเวอร์ได้ แต่ได้รับสถานะ HTTP ${resp.status}`
@@ -535,6 +683,7 @@ router.post('/api/settings/ciam-sso/test', async (req, res) => {
       clearTimeout(timer);
       return res.json({
         status: 'unreachable',
+        latency_ms: Date.now() - startedAt,
         discovery_url: discoveryUrl,
         message: `ยังไม่สามารถติดต่อ ${discoveryUrl} จากสภาพแวดล้อมนี้ (${netErr.message})`
       });
@@ -542,7 +691,10 @@ router.post('/api/settings/ciam-sso/test', async (req, res) => {
   } catch (err) {
     res.status(500).json({ error: 'internal_error', message: err.message });
   }
-});
+}
+
+router.post('/api/settings/ciam-sso/test', handleTestCiamConnection);
+router.post('/api/settings/ciam-sso/test-connection', handleTestCiamConnection);
 
 // ============================================================================
 // GROUP B: OAuth2/OIDC + PKCE (S256) + Local/Admin Login + Break-Glass + Inactive Guard (SSO-04)
@@ -560,11 +712,38 @@ router.get('/api/auth/session', async (req, res) => {
       break_glass_enabled: s.break_glass_enabled === 'true',
       ciam_issuer_url: s.ciam_issuer_url || 'https://ciam.windowasia.com',
       app_domain: s.app_domain || 'https://apex.windowasia.com',
+      idle_timeout_minutes: Math.max(1, Number(s.ciam_idle_timeout_minutes) || 30),
+      idle_warning_seconds: Math.max(10, Number(s.ciam_idle_warning_seconds) || 60),
+      framework_version: CIAM_FRAMEWORK_VERSION,
       database_mode: db.isUsingPostgres() ? 'postgresql' : 'local-fallback',
       user: isAuthenticated ? req.apexUser : null
     });
   } catch (err) {
     res.status(500).json({ error: 'session_check_error', message: err.message });
+  }
+});
+
+router.post('/api/auth/session/keepalive', async (req, res) => {
+  try {
+    if (!req.apexAuthenticated || !req.apexUser) {
+      return res.status(401).json({ error: 'unauthenticated' });
+    }
+    const cookies = parseCookies(req.headers?.cookie || '');
+    const sessionToken = cookies.apex_session;
+    const nowMs = Date.now();
+    if (sessionToken) {
+      const sess = ssoSessions.get(sessionToken);
+      if (sess) sess.lastActivityAt = nowMs;
+      await db.touchSessionActivity(sessionToken, nowMs);
+    }
+    const s = await db.getSystemSettings();
+    res.json({
+      status: 'ok',
+      last_activity_at: new Date(nowMs).toISOString(),
+      idle_timeout_minutes: Math.max(1, Number(s.ciam_idle_timeout_minutes) || 30)
+    });
+  } catch (err) {
+    res.status(500).json({ error: 'keepalive_error', message: err.message });
   }
 });
 
@@ -574,8 +753,10 @@ router.get('/api/auth/sso/config', async (req, res) => {
     const s = await db.getSystemSettings();
     const ssoEnabled = s.ciam_enabled === 'true';
     const breakGlassActive = s.break_glass_enabled === 'true';
+    res.setHeader('X-CIAM-Framework-Version', CIAM_FRAMEWORK_VERSION);
     res.json({
       app_code: s.app_code || 'apex',
+      framework_version: CIAM_FRAMEWORK_VERSION,
       sso_enabled: ssoEnabled,
       ciam_enabled: ssoEnabled,
       break_glass_active: breakGlassActive,
@@ -583,6 +764,7 @@ router.get('/api/auth/sso/config', async (req, res) => {
       issuer_url: s.ciam_issuer_url || 'https://ciam.windowasia.com',
       ciam_base_url: s.ciam_issuer_url || 'https://ciam.windowasia.com',
       client_id: s.ciam_client_id || 'apex-spoke-client',
+      idle_timeout_minutes: Math.max(1, Number(s.ciam_idle_timeout_minutes) || 30),
       login_button_label: 'เข้าสู่ระบบด้วย Window Asia SSO',
       fallback_ad_available: true
     });
@@ -599,23 +781,23 @@ router.post('/api/auth/login', authRateLimiter, async (req, res) => {
     });
     if (!passedGuards) return;
 
-    const { identifier, password } = req.body || {};
+    const { username, identifier, password } = req.body || {};
     const s = await db.getSystemSettings();
     const users = await db.getCollection('users');
-    const cleanId = String(identifier || '').trim().toLowerCase();
+    const cleanId = String(username || identifier || '').trim().toLowerCase();
     const clientIp = getClientIp(req);
 
     if (!cleanId || !password) {
       return res.status(400).json({
         error: 'missing_credentials',
-        message: 'กรุณาระบุรหัสผู้ใช้งานและรหัสผ่านให้ครบถ้วน'
+        message: 'กรุณาระบุ Username และรหัสผ่านให้ครบถ้วน'
       });
     }
 
     let userRecord = findUserFlexible(users, cleanId);
 
-    if (!userRecord && (cleanId === 'admin' || cleanId === 'u01@windowasia.co.th')) {
-      userRecord = users.find(u => u.id === 'U01') || null;
+    if (!userRecord && (cleanId === 'admin' || cleanId === 'admin@windowasia.com' || cleanId === 'u01@windowasia.co.th')) {
+      userRecord = users.find(u => isPrimaryAdminUser(u) || u.id === 'U01') || null;
     }
 
     if (!userRecord) {
@@ -688,7 +870,7 @@ router.post('/api/auth/login', authRateLimiter, async (req, res) => {
     }
 
     // 3-Tier Policy (1b & 2): Non-AD Local Users without initial password must complete First-Time Registration
-    if (!isAdUser && !userRecord.password_hash && userRecord.id !== 'U01') {
+    if (!isAdUser && !userRecord.password_hash && !isPrimaryAdminUser(userRecord)) {
       return res.status(403).json({
         error: 'registration_required',
         username: userRecord.username || userRecord.id,
@@ -696,12 +878,12 @@ router.post('/api/auth/login', authRateLimiter, async (req, res) => {
       });
     }
 
-    // Verify per-user password_hash (or primary admin U01's admin_password_hash ONLY)
+    // Verify per-user password_hash (or primary admin's admin_password_hash ONLY)
     let passwordValid = false;
     let usedBreakGlassGateway = false;
     if (userRecord.password_hash) {
       passwordValid = db.verifyPassword(String(password), userRecord.password_hash);
-    } else if (userRecord.id === 'U01' && s.admin_password_hash) {
+    } else if (isPrimaryAdminUser(userRecord) && s.admin_password_hash) {
       passwordValid = db.verifyPassword(String(password), s.admin_password_hash);
     }
 
@@ -1435,7 +1617,7 @@ router.post('/api/auth/local/change-password', async (req, res) => {
 
     // MANDATORY RULE: AD accounts cannot change local password here
     const isAdUser = userRecord.use_ad_auth === true || (userRecord.use_ad_auth === undefined && userRecord.kind !== 'external');
-    if (isAdUser && userRecord.id !== 'U01') {
+    if (isAdUser && !isPrimaryAdminUser(userRecord)) {
       return res.status(403).json({
         error: 'ad_account_forbidden',
         message: 'บัญชี Active Directory ไม่ได้รับอนุญาตให้เปลี่ยนรหัสผ่านท้องถิ่น กรุณาเปลี่ยนผ่าน Windows หรือ Central IAM Portal'
@@ -1446,7 +1628,7 @@ router.post('/api/auth/local/change-password', async (req, res) => {
     let oldValid = false;
     if (userRecord.password_hash) {
       oldValid = db.verifyPassword(String(old_password), userRecord.password_hash);
-    } else if (userRecord.id === 'U01' && s.admin_password_hash) {
+    } else if (isPrimaryAdminUser(userRecord) && s.admin_password_hash) {
       oldValid = db.verifyPassword(String(old_password), s.admin_password_hash);
     }
 
@@ -1468,7 +1650,7 @@ router.post('/api/auth/local/change-password', async (req, res) => {
     const newHash = db.hashPassword(String(new_password).trim());
     const nowIso = new Date().toISOString();
 
-    if (userRecord.id === 'U01') {
+    if (isPrimaryAdminUser(userRecord)) {
       await db.updateSystemSettings({ admin_password_hash: newHash }, userRecord.id);
     }
 
@@ -1776,7 +1958,12 @@ async function handleSsoCallback(req, res) {
       }
       if (verifiedEmail && u.email) {
         const uEmail = String(u.email).trim().toLowerCase();
-        if (uEmail === 'u01@windowasia.co.th' && subLower && subLower !== 'u01') {
+        if (
+          (uEmail === 'u01@windowasia.co.th' || uEmail === 'admin@windowasia.com') &&
+          subLower &&
+          subLower !== 'admin' &&
+          subLower !== 'u01'
+        ) {
           return false;
         }
         if (uEmail === verifiedEmail) return true;
@@ -1884,6 +2071,7 @@ async function handleSsoCallback(req, res) {
       authMethod: 'ciam_sso',
       mustChangePassword: false,
       authenticatedAt: nowIso,
+      lastActivityAt: Date.now(),
       expiresAt: Date.now() + maxAgeSeconds * 1000
     };
     ssoSessions.set(sessionId, sessionPayload);
@@ -1956,12 +2144,13 @@ async function handleSsoLogout(req, res) {
 router.post('/api/auth/sso/logout', handleSsoLogout);
 router.get('/api/auth/sso/logout', handleSsoLogout);
 
-router.post('/api/auth/sso/break-glass', async (req, res) => {
+async function handleToggleBreakGlass(req, res) {
   try {
     if (!req.apexUser?.permissions?.includes('users')) {
       return res.status(403).json({ error: 'forbidden', message: 'เฉพาะผู้ดูแลระบบเท่านั้น' });
     }
-    const enable = Boolean(req.body?.enabled);
+    const rawFlag = req.body?.break_glass_active !== undefined ? req.body.break_glass_active : req.body?.enabled;
+    const enable = Boolean(rawFlag);
     const reason = String(req.body?.reason || 'Emergency Auth Fallback').trim();
     await db.updateSystemSettings({ break_glass_enabled: String(enable) }, req.apexUser.id);
 
@@ -1978,12 +2167,16 @@ router.post('/api/auth/sso/break-glass', async (req, res) => {
     res.json({
       status: 'ok',
       break_glass_enabled: enable,
+      break_glass_active: enable,
       event_code: enable ? 'BG-01' : 'BG-02'
     });
   } catch (err) {
     res.status(500).json({ error: 'break_glass_error', message: err.message });
   }
-});
+}
+
+router.post('/api/auth/sso/break-glass', handleToggleBreakGlass);
+router.post('/api/auth/sso/break-glass-toggle', handleToggleBreakGlass);
 
 // ============================================================================
 // GROUP C: Push Directory Provisioning (/api/v1/directory/accounts*)
@@ -2046,7 +2239,7 @@ function formatDirectoryAccount(u) {
   };
 }
 
-router.get('/api/v1/directory/accounts', verifyCiamManagementAuth, async (req, res) => {
+async function handleListDirectoryAccounts(req, res) {
   const users = await db.getCollection('users');
   const statusFilter = String(req.query?.status || 'all').trim().toLowerCase();
   const deptFilter = String(req.query?.department || '').trim().toLowerCase();
@@ -2070,9 +2263,11 @@ router.get('/api/v1/directory/accounts', verifyCiamManagementAuth, async (req, r
   });
 
   const activeCount = users.filter(u => u.active !== false).length;
+  res.setHeader('X-CIAM-Framework-Version', CIAM_FRAMEWORK_VERSION);
   res.json({
     app_code: 'apex',
     application_name: 'APEX (Installation Control System)',
+    framework_version: CIAM_FRAMEWORK_VERSION,
     total: filtered.length,
     total_accounts: users.length,
     active_accounts: activeCount,
@@ -2084,9 +2279,12 @@ router.get('/api/v1/directory/accounts', verifyCiamManagementAuth, async (req, r
     },
     accounts: filtered.map(formatDirectoryAccount)
   });
-});
+}
 
-router.post('/api/v1/directory/accounts', verifyCiamManagementAuth, async (req, res) => {
+router.get('/api/v1/directory/accounts', verifyCiamManagementAuth, handleListDirectoryAccounts);
+router.get('/api/directory/accounts', verifyCiamManagementAuth, handleListDirectoryAccounts);
+
+async function handleCreateDirectoryAccount(req, res) {
   const b = req.body || {};
   const s = await db.getSystemSettings();
   const users = await db.getCollection('users');
@@ -2101,16 +2299,38 @@ router.post('/api/v1/directory/accounts', verifyCiamManagementAuth, async (req, 
     });
   }
 
-  const id = existing?.id || b.id || rawUsername || 'U' + Date.now().toString(36).toUpperCase();
-  const username = rawUsername || id;
+  const username = rawUsername || existing?.username || existing?.id || 'user_' + Date.now().toString(36);
+  const id = existing?.id || username;
   const fallbackRole = resolveRoleKeyFromCiam(s.ciam_auto_provision_group, null, 'viewer');
   const resolvedRole = resolveRoleKeyFromCiam(b.role, b.group_name, fallbackRole);
   const kind = b.kind || (['contractor', 'customer'].includes(resolvedRole) ? 'external' : 'internal');
+  const resolvedUseAd = b.use_ad_auth ?? existing?.use_ad_auth ?? kind !== 'external';
   const nowIso = new Date().toISOString();
+
+  let passwordFields = {};
+  if (resolvedUseAd === false && typeof b.password === 'string' && b.password.trim() !== '') {
+    passwordFields = {
+      password_hash: db.hashPassword(b.password.trim()),
+      password_changed_at: nowIso,
+      must_change_password: b.must_change_password !== false,
+      registration_status: 'registered'
+    };
+  } else if (resolvedUseAd === true) {
+    passwordFields = {
+      password_hash: null,
+      must_change_password: false,
+      registration_status: 'active_ad'
+    };
+  } else if (!existing && !existing?.password_hash) {
+    passwordFields = {
+      registration_status: 'pending_invite'
+    };
+  }
+
   const record = {
     ...(existing || {}),
     id,
-    uid: b.external_id || username,
+    uid: username,
     username,
     external_id: b.external_id || username,
     name: b.full_name || b.name || existing?.name || username || 'CIAM Provisioned User',
@@ -2121,10 +2341,12 @@ router.post('/api/v1/directory/accounts', verifyCiamManagementAuth, async (req, 
     phone: b.phone || existing?.phone || '',
     role: resolvedRole,
     kind,
-    use_ad_auth: b.use_ad_auth ?? existing?.use_ad_auth ?? kind !== 'external',
+    use_ad_auth: Boolean(resolvedUseAd),
+    ...passwordFields,
     active: b.is_active !== false,
     is_active: b.is_active !== false,
     status_origin: 'CIAM',
+    status_updated_at: nowIso,
     projects: b.projects || existing?.projects || (resolvedRole === 'admin' ? 'all' : []),
     team: b.team || existing?.team || '',
     grant: b.grant || existing?.grant || [],
@@ -2142,6 +2364,7 @@ router.post('/api/v1/directory/accounts', verifyCiamManagementAuth, async (req, 
       username,
       role: record.role,
       use_ad_auth: record.use_ad_auth,
+      has_initial_password: Boolean(passwordFields.password_hash),
       is_active: record.active,
       client_ip: getClientIp(req)
     }
@@ -2151,9 +2374,13 @@ router.post('/api/v1/directory/accounts', verifyCiamManagementAuth, async (req, 
     status: existing ? 'updated' : 'created',
     id,
     username,
+    framework_version: CIAM_FRAMEWORK_VERSION,
     account: formatDirectoryAccount(record)
   });
-});
+}
+
+router.post('/api/v1/directory/accounts', verifyCiamManagementAuth, handleCreateDirectoryAccount);
+router.post('/api/directory/accounts', verifyCiamManagementAuth, handleCreateDirectoryAccount);
 
 router.put('/api/v1/directory/accounts/:id', verifyCiamManagementAuth, async (req, res) => {
   const users = await db.getCollection('users');
@@ -2330,6 +2557,7 @@ router.post('/api/settings/ciam-sso/sync-now', async (req, res) => {
           body: JSON.stringify({
             app_code: s.app_code || 'apex',
             status: 'HEALTHY',
+            framework_version: CIAM_FRAMEWORK_VERSION,
             sync_type: 'FULL_SYNC',
             accounts: users.map(formatDirectoryAccount)
           }),
@@ -2383,8 +2611,40 @@ router.post('/api/settings/ciam-sso/sync-now', async (req, res) => {
             const action = String(cmd.action || '').toUpperCase();
             if (!uname || uname === 'ALL_ACCOUNTS') continue;
             const target = findUserFlexible(users, uname);
-            if (action === 'DISABLE_USER' && target && target.id !== 'U01' && !target.is_status_locked) {
-              if (target.active !== false) {
+            const cmdTs = cmd.issued_at ? new Date(cmd.issued_at).getTime() : Date.now();
+            const targetTs = target?.status_updated_at ? new Date(target.status_updated_at).getTime() : 0;
+            const remoteIsNewer = !Number.isFinite(targetTs) || cmdTs >= targetTs;
+
+            if (action === 'PROVISION_USER' && !target) {
+              const acctMeta = assignedList.find(a => String(a.username || '').trim().toLowerCase() === uname.toLowerCase()) || {};
+              const rKey = resolveRoleKeyFromCiam(acctMeta.role, acctMeta.group_name, fallbackRole);
+              const isExt = ['contractor', 'customer'].includes(rKey);
+              const newDoc = {
+                id: uname,
+                uid: uname,
+                username: uname,
+                external_id: uname,
+                name: acctMeta.full_name || acctMeta.name || uname,
+                department: acctMeta.department || '',
+                title: acctMeta.department || 'พนักงาน (Central IAM)',
+                email: acctMeta.email || '',
+                role: rKey,
+                kind: isExt ? 'external' : 'internal',
+                use_ad_auth: acctMeta.use_ad_auth ?? !isExt,
+                active: true,
+                is_active: true,
+                status_origin: 'CIAM',
+                status_updated_at: nowIso,
+                projects: rKey === 'admin' ? 'all' : [],
+                grant: [],
+                deny: [],
+                createdAt: nowIso
+              };
+              await db.setDoc('users', uname, newDoc, 'ciam-sync');
+              users.push(newDoc);
+              provisionedCount++;
+            } else if (action === 'DISABLE_USER' && target && !isPrimaryAdminUser(target) && !target.is_status_locked) {
+              if (target.active !== false && remoteIsNewer) {
                 await db.updateDoc(
                   'users',
                   target.id,
@@ -2395,7 +2655,7 @@ router.post('/api/settings/ciam-sso/sync-now', async (req, res) => {
                 updatedCount++;
               }
             } else if (action === 'ENABLE_USER' && target && !target.is_status_locked) {
-              if (target.active === false && target.status_origin !== 'LOCAL') {
+              if (target.active === false && (target.status_origin !== 'LOCAL' || remoteIsNewer)) {
                 await db.updateDoc(
                   'users',
                   target.id,
@@ -2440,8 +2700,10 @@ router.post('/api/settings/ciam-sso/sync-now', async (req, res) => {
         ? `ซิงค์ข้อมูลกับ Central IAM สำเร็จ (${users.length} บัญชี · สร้างใหม่ ${provisionedCount} · ปรับสถานะ ${updatedCount})`
         : `บันทึกการตรวจสอบบัญชีผู้ใช้ในระบบ (${users.length} บัญชี)${remoteError ? ` — หมายเหตุ CIAM: ${remoteError}` : ''}`;
 
+    res.setHeader('X-CIAM-Framework-Version', CIAM_FRAMEWORK_VERSION);
     res.json({
       status: 'ok',
+      framework_version: CIAM_FRAMEWORK_VERSION,
       mode: syncMode,
       synced_accounts: users.length,
       provisioned: provisionedCount,
@@ -2466,6 +2728,9 @@ router.get('/api/v1/audit/logs', async (req, res) => {
   }
 });
 
+router.CIAM_FRAMEWORK_VERSION = CIAM_FRAMEWORK_VERSION;
+router.createLoginChallenge = createLoginChallenge;
+router.verifyLoginChallenge = verifyLoginChallenge;
 router.validatePasswordComplexity = validatePasswordComplexity;
 router.checkPasswordExpiry90Days = checkPasswordExpiry90Days;
 router.LOCAL_PASSWORD_EXPIRY_DAYS = LOCAL_PASSWORD_EXPIRY_DAYS;

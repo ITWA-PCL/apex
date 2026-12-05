@@ -11,8 +11,10 @@ const {
   isDocInUserScope,
   sanitizeDocForResponse,
   filterAndSanitizeCollectionForUser,
-  revokeUserSessions
+  revokeUserSessions,
+  isPrimaryAdminUser
 } = require('../security/rbac');
+const { extractClientIp } = require('../security/headers');
 
 const router = express.Router();
 
@@ -44,19 +46,28 @@ function sanitizeIncomingUserPayload(body = {}, existingDoc = null) {
 
 async function prepareUserMutation(req, res, targetId, existingDoc, rawBody = {}) {
   const docId = String(targetId || rawBody.id || existingDoc?.id || '').trim();
+  const isPrimaryAdmin = isPrimaryAdminUser(existingDoc || docId);
 
-  if (docId === 'U01' && rawBody.role && rawBody.role !== 'admin') {
+  if (isPrimaryAdmin && rawBody.role && rawBody.role !== 'admin') {
     res.status(403).json({
       error: 'forbidden',
-      message: 'ไม่อนุญาตให้ลดระดับสิทธิ์ของบัญชีผู้ดูแลระบบหลัก (U01)'
+      message: 'ไม่อนุญาตให้ลดระดับสิทธิ์ของบัญชีผู้ดูแลระบบหลัก (admin)'
     });
     return null;
   }
 
-  if (docId === 'U01' && (rawBody.active === false || rawBody.is_active === false)) {
+  if (isPrimaryAdmin && (rawBody.active === false || rawBody.is_active === false)) {
     res.status(403).json({
       error: 'forbidden',
-      message: 'ไม่อนุญาตให้ปิดการใช้งานบัญชีผู้ดูแลระบบหลัก (U01)'
+      message: 'ไม่อนุญาตให้ปิดการใช้งานบัญชีผู้ดูแลระบบหลัก (admin)'
+    });
+    return null;
+  }
+
+  if (isPrimaryAdmin && rawBody.username !== undefined && String(rawBody.username || '').trim().toLowerCase() !== 'admin') {
+    res.status(403).json({
+      error: 'forbidden',
+      message: 'ไม่อนุญาตให้เปลี่ยน Username ของบัญชีผู้ดูแลระบบหลัก (ต้องเป็น admin)'
     });
     return null;
   }
@@ -73,7 +84,7 @@ async function prepareUserMutation(req, res, targetId, existingDoc, rawBody = {}
           actorId: req.apexUser?.id || null,
           actorEmail: req.apexUser?.email || null,
           actorRole: req.apexUser?.role || null,
-          ipAddress: req.ip,
+          ipAddress: extractClientIp(req),
           targetResource: `users/${docId}`,
           details: { reason: 'is_status_locked', attempted_active: nextActive }
         });
@@ -136,9 +147,7 @@ async function prepareUserMutation(req, res, targetId, existingDoc, rawBody = {}
 
   if (rawBody.username !== undefined) {
     payload.username = String(rawBody.username || '').trim();
-    if (!payload.uid && !existingDoc?.uid) {
-      payload.uid = payload.username;
-    }
+    payload.uid = payload.username;
   }
 
   const effectiveRole = rawBody.role !== undefined ? rawBody.role : existingDoc?.role;
@@ -148,13 +157,13 @@ async function prepareUserMutation(req, res, targetId, existingDoc, rawBody = {}
     ['contractor', 'customer'].includes(String(effectiveRole || '').toLowerCase());
   payload.kind = isExt ? 'external' : 'internal';
 
-  if (isExt) {
+  if (isExt || isPrimaryAdmin) {
     payload.use_ad_auth = false;
   } else if (rawBody.use_ad_auth !== undefined || !existingDoc) {
     payload.use_ad_auth =
       rawBody.use_ad_auth !== undefined
         ? Boolean(rawBody.use_ad_auth)
-        : (existingDoc?.use_ad_auth ?? docId !== 'U01');
+        : (existingDoc?.use_ad_auth ?? true);
   } else if (existingDoc && existingDoc.use_ad_auth !== undefined) {
     payload.use_ad_auth = Boolean(existingDoc.use_ad_auth);
   }
@@ -252,7 +261,7 @@ async function finalizeMutationSideEffects(
       actorId: req.apexUser?.id || null,
       actorEmail: req.apexUser?.email || null,
       actorRole: req.apexUser?.role || null,
-      ipAddress: req.ip,
+      ipAddress: extractClientIp(req),
       targetResource: `users/${id}`,
       details: {
         username: saved.username || null,
@@ -269,12 +278,13 @@ async function finalizeMutationSideEffects(
 
     const notifier = require('../security/notifier');
     let inviteResult = null;
+    const clientIp = extractClientIp(req);
     if (
       saved.use_ad_auth === false &&
       isNowActive &&
       (wantSendInvite || (!prevDoc && !saved.password_hash))
     ) {
-      inviteResult = await notifier.createRegistrationInvite(saved, req.apexUser, req.ip);
+      inviteResult = await notifier.createRegistrationInvite(saved, req.apexUser, clientIp);
     } else if (!prevDoc) {
       const s = await db.getSystemSettings();
       if (s.telegram_enabled === 'true' && s.telegram_notify_user_provision === 'true') {
@@ -284,7 +294,7 @@ async function finalizeMutationSideEffects(
             chatId: saved.telegram_chat_id || '',
             eventType: 'user_created',
             actor: req.apexUser,
-            ipAddress: req.ip,
+            ipAddress: clientIp,
             targetResource: `users/${id}`
           })
           .catch(() => {});
@@ -298,7 +308,7 @@ async function finalizeMutationSideEffects(
       actorId: req.apexUser?.id || null,
       actorEmail: req.apexUser?.email || null,
       actorRole: req.apexUser?.role || null,
-      ipAddress: req.ip,
+      ipAddress: extractClientIp(req),
       targetResource: `roles/${id}`,
       details: {
         method: req.method,
@@ -412,16 +422,27 @@ router.post('/api/v1/seed', async (req, res) => {
       let seq = 0;
       for (const d of docs) {
         if (!d || typeof d !== 'object') continue;
-        const docId = d.id || d.code || d.no || `d${++seq}`;
+        let docId = col === 'users'
+          ? String(d.username || d.id || d.code || d.no || `d${++seq}`).trim()
+          : (d.id || d.code || d.no || `d${++seq}`);
         let payload = { ...d, id: docId };
         if (col === 'users') {
-          const existingUser = await db.getDoc('users', docId);
-          payload = sanitizeIncomingUserPayload(payload, existingUser);
-          if (docId === 'U01') {
+          if (docId.toUpperCase() === 'U01' || isPrimaryAdminUser(payload)) {
+            docId = 'admin';
+            payload.id = 'admin';
+            payload.uid = 'admin';
+            payload.username = 'admin';
+            payload.use_ad_auth = false;
             payload.role = 'admin';
             payload.is_active = true;
             payload.active = true;
+          } else {
+            const uname = String(payload.username || payload.uid || docId).trim();
+            payload.username = uname;
+            payload.uid = uname;
           }
+          const existingUser = await db.getDoc('users', docId);
+          payload = sanitizeIncomingUserPayload(payload, existingUser);
         }
         await db.setDoc(col, docId, payload, req.apexUser.id || 'initial-seed');
         totalDocs++;
@@ -432,6 +453,7 @@ router.post('/api/v1/seed', async (req, res) => {
       actorId: req.apexUser?.id || 'system',
       actorEmail: req.apexUser?.email || '',
       actorRole: req.apexUser?.role || 'admin',
+      ipAddress: extractClientIp(req),
       targetResource: 'apex_documents',
       details: { total_seeded_documents: totalDocs }
     });
@@ -523,10 +545,10 @@ async function authorizeAndSanitizeMutation(req, res, collection, targetId = nul
       });
       return null;
     }
-    if (isDelete && collection === 'users' && targetId === 'U01') {
+    if (isDelete && collection === 'users' && isPrimaryAdminUser(targetId)) {
       res.status(403).json({
         error: 'forbidden',
-        message: 'ไม่อนุญาตให้ลบบัญชีผู้ดูแลระบบหลัก (U01)'
+        message: 'ไม่อนุญาตให้ลบบัญชีผู้ดูแลระบบหลัก (admin)'
       });
       return null;
     }
@@ -609,9 +631,12 @@ router.post('/api/v1/db/:collection', async (req, res) => {
     const col = req.params.collection;
     const body = req.body || {};
     const id =
-      body.id ||
-      body.code ||
-      `d_${Date.now().toString(36)}_${crypto.randomBytes(3).toString('hex')}`;
+      col === 'users'
+        ? String(body.username || body.id || body.code || '').trim() ||
+          `d_${Date.now().toString(36)}_${crypto.randomBytes(3).toString('hex')}`
+        : (body.id ||
+          body.code ||
+          `d_${Date.now().toString(36)}_${crypto.randomBytes(3).toString('hex')}`);
 
     const auth = await authorizeAndSanitizeMutation(req, res, col, id, false);
     if (!auth) return;
@@ -704,10 +729,10 @@ router.delete('/api/v1/db/:collection/:id', async (req, res) => {
     if (!auth) return;
 
     if (collection === 'users') {
-      if (id === 'U01') {
+      if (isPrimaryAdminUser(id)) {
         return res.status(403).json({
           error: 'forbidden',
-          message: 'ไม่อนุญาตให้ลบบัญชีผู้ดูแลระบบหลัก (U01)'
+          message: 'ไม่อนุญาตให้ลบบัญชีผู้ดูแลระบบหลัก (admin)'
         });
       }
       if (auth.existingDoc && auth.existingDoc.is_status_locked === true) {
@@ -727,7 +752,7 @@ router.delete('/api/v1/db/:collection/:id', async (req, res) => {
       actorId: req.apexUser.id,
       actorEmail: req.apexUser.email,
       actorRole: req.apexUser.role,
-      ipAddress: req.ip,
+      ipAddress: extractClientIp(req),
       targetResource: `${collection}/${id}`,
       details: { action: 'delete' }
     });

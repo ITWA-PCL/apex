@@ -1,0 +1,32 @@
+# 05. Architecture Decisions & Gotchas — APEX
+
+## 1. Architecture Decision Records (ADRs)
+
+1. **ADR-01: Zero `.env` Dependency for CIAM & AI Configuration**
+   - All runtime auth/SSO/notification/AI keys live in PostgreSQL `system_settings` so configuration changes take effect immediately without container rebuilds or `.env` edits.
+2. **ADR-02: Canonical `Username = User ID` & Primary Local Admin `admin`**
+   - User documents use `username` as canonical `id` and `uid` (`id = uid = username`) so APEX identities align 1:1 with Active Directory `sAMAccountName` and Central IAM.
+   - The legacy bootstrap account `U01` was migrated to canonical `admin` (`use_ad_auth: false`), freeing personal AD usernames (such as `Patinun.T`) to be provisioned cleanly as individual AD accounts.
+3. **ADR-03: Clock-Skew-Proof HMAC Login Challenge (v2.16.0)**
+   - Timing guard uses server-signed HMAC tokens (`GET /api/v1/auth/login-challenge`) comparing `server_now - signed_server_ts >= 350ms` instead of raw client `Date.now()`, eliminating false positives from client clock skew or browser password managers.
+4. **ADR-04: Dual-Timer Idle Session Timeout (v2.15.0)**
+   - Combines an absolute hard session TTL (`ciam_session_ttl_minutes`, default 480m) with a configurable sliding inactivity limit (`ciam_idle_timeout_minutes`, default 30m) enforced both in `rbac.js` (`TO-01`) and via a 60-second frontend warning modal.
+5. **ADR-05: 2FA OTP Client Transaction Binding & Anti-Redirect Leak Guard**
+   - Password verification issues a random 32-byte `pre_auth_token` bound to `otp_challenge_token_hash` + HttpOnly `apex_otp_challenge` cookie; SMTP requires TLS/STARTTLS; email webhooks require `https://` with `redirect: 'manual'` rejecting 3xx redirects.
+6. **ADR-06: Track A vs Track B Modular Isolation**
+   - Security/IAM upgrades live in `app/src/security/`, `app/src/db/postgres.js`, and `app/public/js/ciam-admin-panel.js`, preserving CFO business workflows (`app/src/workflow/`) and `install-tracker_26.html` UI fidelity.
+
+## 2. Critical Operational Gotchas
+
+- **Do NOT overwrite AD accounts with Local Password rotation:** `use_ad_auth === true` accounts must NEVER enter the 90-day local rotation or `register-first-time` flows.
+- **Do NOT store secrets in `docs/blueprint/*.md`:** Only reference `system_settings` key names or env var names (ISO 27001 Zero-Secrets Rule).
+- **Mandatory Client IP in `transaction_logs`:** Always extract the first IP from `X-Forwarded-For` via `extractClientIp(req)`, or `'127.0.0.1 (SYSTEM)'` for background/cron tasks.
+- **Delivery Fee Tax Rule:** Construction delivery charges (`delivery` / `dlv`) are **always VAT 0% (exempt)**.
+- **Retention Release (`F-17`):** Must lock against `allAccDate(project, team)` — never issue before 100% of a team's openings are accepted.
+
+## 3. Pre-Commit & "No Doc, No Done" Checklist
+
+- [ ] Read `docs/blueprint/*.md` before modifying routes, DB schemas, or workflows.
+- [ ] Update affected `docs/blueprint/*.md` files whenever APIs, tables, or security flows change.
+- [ ] Confirm zero secrets, tokens, or passwords appear in `docs/blueprint/*.md`.
+- [ ] Run `node scripts/verify-local.js` and confirm **0 Errors** before committing or pushing.

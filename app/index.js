@@ -17,6 +17,7 @@ const { securityHeadersMiddleware, createRateLimiter } = require('./src/security
 const { resolveRequestUser, enforceApiAuthentication } = require('./src/security/rbac');
 const ciamRouter = require('./src/security/ciam');
 const { router: copilotRouter } = require('./src/security/copilot');
+const blueprintRouter = require('./src/security/blueprint');
 const collectionsRouter = require('./src/workflow/collections-api');
 
 const app = express();
@@ -45,14 +46,17 @@ app.get('/api/health', async (req, res) => {
     domain: settings.app_domain || 'https://apex.windowasia.com',
     database: db.isUsingPostgres() ? 'postgresql' : 'local-fallback',
     ciam_v2_9_0: true,
+    ciam_v2_16_0: true,
+    framework_version: ciamRouter.CIAM_FRAMEWORK_VERSION || '2.16.0',
     authenticated: Boolean(req.apexAuthenticated),
     timestamp: new Date().toISOString()
   });
 });
 
-// 5. Mount Track A: Central IAM v2.9.0 (Groups A, B, C, D) & Group E AI Copilot
+// 5. Mount Track A: Central IAM v2.16.0 (Groups A-D), Group E AI Copilot & Group I Blueprint
 app.use(ciamRouter);
 app.use(copilotRouter);
+app.use(blueprintRouter);
 
 // 6. Mount Track B (CFO): 22 Collections Real-Time API, SSE & Financial Engine
 app.use(collectionsRouter);

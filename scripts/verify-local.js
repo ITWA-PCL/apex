@@ -24,6 +24,7 @@ const filesToCheck = [
   'app/src/security/ciam.js',
   'app/src/security/notifier.js',
   'app/src/security/copilot.js',
+  'app/src/security/blueprint.js',
   'app/src/workflow/finance-engine.js',
   'app/src/workflow/collections-api.js',
   'app/public/js/apex-cloud-bridge.js',
@@ -262,14 +263,18 @@ async function runVerification() {
   const collectionsRouter = require('../app/src/workflow/collections-api');
   await db.setDoc(
     'users',
-    'U01',
+    'admin',
     {
-      id: 'U01',
-      uid: 'U01',
+      id: 'admin',
+      uid: 'admin',
+      username: 'admin',
       email: 'admin@windowasia.com',
       name: 'System Admin',
       role: 'admin',
+      kind: 'internal',
+      use_ad_auth: false,
       is_active: true,
+      active: true,
       password_hash: db.hashPassword('AdminStrongPass!999')
     },
     'test'
@@ -338,7 +343,8 @@ async function runVerification() {
       rbac.ssoSessions.set(`test_${userId}`, {
         userId,
         email: `${userId}@windowasia.com`,
-        role: userId === 'U01' ? 'admin' : userId === 'V01' ? 'viewer' : 'contractor',
+        role: userId === 'admin' ? 'admin' : userId === 'V01' ? 'viewer' : 'contractor',
+        lastActivityAt: Date.now(),
         expiresAt: Date.now() + 60000
       });
       const res = {
@@ -399,8 +405,8 @@ async function runVerification() {
   const viewerGetUsers = await invokeCollectionsRoute('GET', '/api/v1/db/users', 'V01');
   assert.strictEqual(viewerGetUsers.statusCode, 403, 'Viewer must receive 403 on GET /api/v1/db/users');
 
-  const viewerGetAdminDoc = await invokeCollectionsRoute('GET', '/api/v1/db/users/U01', 'V01');
-  assert.strictEqual(viewerGetAdminDoc.statusCode, 403, 'Viewer must receive 403 on GET /api/v1/db/users/U01');
+  const viewerGetAdminDoc = await invokeCollectionsRoute('GET', '/api/v1/db/users/admin', 'V01');
+  assert.strictEqual(viewerGetAdminDoc.statusCode, 403, 'Viewer must receive 403 on GET /api/v1/db/users/admin');
 
   const viewerGetBudgets = await invokeCollectionsRoute('GET', '/api/v1/db/budgets', 'V01');
   assert.strictEqual(viewerGetBudgets.statusCode, 403, 'Viewer must receive 403 on GET /api/v1/db/budgets');
@@ -425,7 +431,7 @@ async function runVerification() {
   assert.ok(!rawBootstrapJson.includes('pbkdf2_sha256'), 'Bootstrap response must NEVER leak PBKDF2 hash strings');
 
   // Even Admin reading /api/v1/db/users must not receive password_hash in response
-  const adminGetUsers = await invokeCollectionsRoute('GET', '/api/v1/db/users', 'U01');
+  const adminGetUsers = await invokeCollectionsRoute('GET', '/api/v1/db/users', 'admin');
   assert.strictEqual(adminGetUsers.statusCode, 200, 'Admin must be allowed to read /api/v1/db/users');
   assert.ok(
     !JSON.stringify(adminGetUsers.body).includes('password_hash'),
@@ -433,7 +439,7 @@ async function runVerification() {
   );
 
   // Admin attempting to re-seed when projects already exist must receive 409 already_seeded (even with force: true)
-  const adminReSeed = await invokeCollectionsRoute('POST', '/api/v1/seed', 'U01', {
+  const adminReSeed = await invokeCollectionsRoute('POST', '/api/v1/seed', 'admin', {
     force: true,
     seed: { projects: [{ id: 'P99', name: 'Overwrite Attempt' }] }
   });
@@ -795,7 +801,7 @@ async function runVerification() {
   });
 
   // 11b. Local User Management via /api/v1/db/users: complexity + duplicate username + audit + sanitization
-  const weakPwdCreate = await invokeCollectionsRoute('POST', '/api/v1/db/users', 'U01', {
+  const weakPwdCreate = await invokeCollectionsRoute('POST', '/api/v1/db/users', 'admin', {
     id: 'USR_WEAK',
     name: 'Weak User',
     username: 'weak.user',
@@ -810,7 +816,7 @@ async function runVerification() {
   assert.strictEqual(weakPwdCreate.statusCode, 400, 'Weak password on POST /api/v1/db/users must be rejected');
   assert.strictEqual(weakPwdCreate.body.error, 'complexity_violation');
 
-  const dupUsernameCreate = await invokeCollectionsRoute('POST', '/api/v1/db/users', 'U01', {
+  const dupUsernameCreate = await invokeCollectionsRoute('POST', '/api/v1/db/users', 'admin', {
     id: 'USR_DUP',
     name: 'Dup Username',
     username: 'SOMCHAI.P',
@@ -822,8 +828,7 @@ async function runVerification() {
   assert.strictEqual(dupUsernameCreate.statusCode, 400, 'Duplicate username must be rejected');
   assert.strictEqual(dupUsernameCreate.body.error, 'duplicate_username');
 
-  const validLocalCreate = await invokeCollectionsRoute('POST', '/api/v1/db/users', 'U01', {
-    id: 'USR_LOCAL_OK',
+  const validLocalCreate = await invokeCollectionsRoute('POST', '/api/v1/db/users', 'admin', {
     name: 'Valid Contractor',
     username: 'contractor.k',
     department: 'Subcon Team A',
@@ -838,26 +843,27 @@ async function runVerification() {
     must_change_password: true
   });
   assert.strictEqual(validLocalCreate.statusCode, 201, 'Valid local user creation must succeed');
+  assert.strictEqual(validLocalCreate.body.id, 'contractor.k', 'User doc ID must match canonical username');
   assert.strictEqual(validLocalCreate.body.data.has_password, true, 'Response must expose has_password=true');
   assert.strictEqual(validLocalCreate.body.data.password_hash, undefined, 'Response must never expose password_hash');
   assert.strictEqual(validLocalCreate.body.data.password, undefined, 'Response must never expose plaintext password');
 
   // 11c. Deactivating user via PATCH /api/v1/db/users/:id revokes sessions & enforces is_status_locked
-  const deactivateRes = await invokeCollectionsRoute('PATCH', '/api/v1/db/users/USR_LOGIN_1', 'U01', {
+  const deactivateRes = await invokeCollectionsRoute('PATCH', '/api/v1/db/users/USR_LOGIN_1', 'admin', {
     active: false
   });
   assert.strictEqual(deactivateRes.statusCode, 200, 'Deactivating non-locked user must succeed');
   assert.strictEqual(rbac.ssoSessions.has(persistedToken), false, 'In-memory session must be revoked on disable');
   assert.strictEqual(await db.getSession(persistedToken), null, 'Persisted DB session must be revoked on disable');
 
-  const spokeLockAttempt = await invokeCollectionsRoute('PATCH', '/api/v1/db/users/LOCK01', 'U01', {
+  const spokeLockAttempt = await invokeCollectionsRoute('PATCH', '/api/v1/db/users/LOCK01', 'admin', {
     active: true
   });
   assert.strictEqual(spokeLockAttempt.statusCode, 409, 'Updating active status on CIAM-locked user must return 409');
   assert.strictEqual(spokeLockAttempt.body.error, 'status_locked');
 
   const logsAfterMgmt = await db.getAuditLogs(30);
-  assert.ok(logsAfterMgmt.some(l => l.event_code === 'USER-CREATE' && l.target_resource === 'users/USR_LOCAL_OK'), 'USER-CREATE audit log must be recorded');
+  assert.ok(logsAfterMgmt.some(l => l.event_code === 'USER-CREATE' && l.target_resource === 'users/contractor.k'), 'USER-CREATE audit log must be recorded');
   assert.ok(logsAfterMgmt.some(l => l.event_code === 'SSO-04' && l.target_resource === 'users/USR_LOGIN_1'), 'SSO-04 revocation audit log must be recorded');
   assert.ok(logsAfterMgmt.some(l => l.event_code === 'SPOKE_OVERRIDE_REJECTED' && l.target_resource === 'users/LOCK01'), 'SPOKE_OVERRIDE_REJECTED audit log must be recorded');
 
@@ -935,8 +941,9 @@ async function runVerification() {
         body,
         apexAuthenticated: true,
         apexUser: {
-          id: 'U01',
+          id: 'admin',
           uid: 'admin',
+          username: 'admin',
           email: 'admin@windowasia.com',
           role: 'admin',
           permissions: ['users']
@@ -966,8 +973,7 @@ async function runVerification() {
   }
 
   // 12a. 3-Tier User Standardization & AD-Only Guard
-  const extConCreate = await invokeCollectionsRoute('POST', '/api/v1/db/users', 'U01', {
-    id: 'EXT_CON_1',
+  const extConCreate = await invokeCollectionsRoute('POST', '/api/v1/db/users', 'admin', {
     name: 'Contractor Invite One',
     username: 'ext.con1',
     email: 'con1@contractor.co.th',
@@ -982,19 +988,19 @@ async function runVerification() {
     send_invite: true
   });
   assert.strictEqual(extConCreate.statusCode, 201, 'Creating external contractor with send_invite must return 201');
+  assert.strictEqual(extConCreate.body.id, 'ext.con1', 'User ID must match canonical username ext.con1');
   assert.strictEqual(extConCreate.body.data.use_ad_auth, false, 'External account must always force use_ad_auth=false');
   assert.strictEqual(extConCreate.body.data.has_pending_invite, true, 'External account with send_invite must expose has_pending_invite=true');
   assert.strictEqual(extConCreate.body.data.registration_status, 'pending_invite', 'Initial invite status must be pending_invite');
   assert.ok(extConCreate.body.invite && /^\d{6}$/.test(extConCreate.body.invite.invite_otp), 'Invite response must include 6-digit OTP');
   assert.ok(String(extConCreate.body.invite.registration_url || '').includes('register_token='), 'Invite response must include registration_url');
 
-  const extConGet = await invokeCollectionsRoute('GET', '/api/v1/db/users/EXT_CON_1', 'U01');
+  const extConGet = await invokeCollectionsRoute('GET', '/api/v1/db/users/ext.con1', 'admin');
   assert.strictEqual(extConGet.statusCode, 200);
   assert.strictEqual(extConGet.body.data.invite_token_hash, undefined, 'Sanitized user doc must never leak invite_token_hash');
   assert.strictEqual(extConGet.body.data.invite_otp_hash, undefined, 'Sanitized user doc must never leak invite_otp_hash');
 
-  const intAdCreate = await invokeCollectionsRoute('POST', '/api/v1/db/users', 'U01', {
-    id: 'INT_AD_ONLY',
+  const intAdCreate = await invokeCollectionsRoute('POST', '/api/v1/db/users', 'admin', {
     name: 'Internal AD Only',
     username: 'ad.only1',
     email: 'adonly@windowasia.com',
@@ -1010,7 +1016,7 @@ async function runVerification() {
   assert.strictEqual(intAdCreate.body.data.has_password, false, 'AD user must strip local password_hash');
   assert.strictEqual(intAdCreate.body.data.registration_status, 'active_ad', 'AD user must have registration_status=active_ad');
 
-  await db.updateSystemSettings({ ciam_enabled: 'true', break_glass_enabled: 'false' }, 'U01');
+  await db.updateSystemSettings({ ciam_enabled: 'true', break_glass_enabled: 'false' }, 'admin');
   const adLoginBlocked = await invokeCiamReq('POST', '/api/auth/login', {
     headers: { 'x-forwarded-for': '127.0.0.1' },
     body: {
@@ -1019,7 +1025,7 @@ async function runVerification() {
       form_render_ts: Date.now() - 2000
     }
   });
-  await db.updateSystemSettings({ ciam_enabled: 'false', break_glass_enabled: 'false' }, 'U01');
+  await db.updateSystemSettings({ ciam_enabled: 'false', break_glass_enabled: 'false' }, 'admin');
   assert.strictEqual(adLoginBlocked.statusCode, 403, 'AD-managed user must be rejected on local password login when SSO is active');
   assert.strictEqual(adLoginBlocked.body.error, 'ad_sso_required');
   const adAuditLogs = await db.getAuditLogs(20);
@@ -1037,13 +1043,13 @@ async function runVerification() {
   assert.strictEqual(pendingLoginRes.statusCode, 403, 'Passwordless pending Non-AD account must require first-time registration');
   assert.strictEqual(pendingLoginRes.body.error, 'registration_required');
 
-  const sendInviteRes = await invokeAdminCiamReq('POST', '/api/v1/users/EXT_CON_1/send-invite');
+  const sendInviteRes = await invokeAdminCiamReq('POST', '/api/v1/users/ext.con1/send-invite');
   assert.strictEqual(sendInviteRes.statusCode, 200, 'POST /api/v1/users/:id/send-invite must return 200');
   assert.ok(/^\d{6}$/.test(sendInviteRes.body.invite_otp), 'send-invite must generate 6-digit invite_otp');
   assert.ok(String(sendInviteRes.body.registration_url || '').includes('register_token='), 'send-invite must return registration_url');
 
   const inviteAuditLogs = await db.getAuditLogs(20);
-  assert.ok(inviteAuditLogs.some(l => l.event_code === 'USER-INVITE' && l.target_resource === 'users/EXT_CON_1'), 'USER-INVITE audit log must be recorded');
+  assert.ok(inviteAuditLogs.some(l => l.event_code === 'USER-INVITE' && l.target_resource === 'users/ext.con1'), 'USER-INVITE audit log must be recorded');
   assert.ok(inviteAuditLogs.some(l => l.event_code === 'NOTIFY-EMAIL'), 'NOTIFY-EMAIL audit log must be recorded');
   assert.ok(inviteAuditLogs.some(l => l.event_code === 'NOTIFY-TELEGRAM'), 'NOTIFY-TELEGRAM audit log must be recorded');
 
@@ -1060,15 +1066,15 @@ async function runVerification() {
   const regSetCookie = regCompleteRes.headers['Set-Cookie'] || regCompleteRes.headers['set-cookie'] || '';
   assert.ok(/apex_session=[^;]+/.test(String(regSetCookie)), 'First-time registration must issue apex_session cookie');
 
-  const extConAfterReg = await invokeCollectionsRoute('GET', '/api/v1/db/users/EXT_CON_1', 'U01');
+  const extConAfterReg = await invokeCollectionsRoute('GET', '/api/v1/db/users/ext.con1', 'admin');
   assert.strictEqual(extConAfterReg.body.data.registration_status, 'registered');
   assert.strictEqual(extConAfterReg.body.data.has_password, true);
   assert.strictEqual(extConAfterReg.body.data.has_pending_invite, false);
   const regAuditLogs = await db.getAuditLogs(20);
-  assert.ok(regAuditLogs.some(l => l.event_code === 'USER-REGISTER' && l.actor_id === 'EXT_CON_1'), 'USER-REGISTER audit log must be recorded');
+  assert.ok(regAuditLogs.some(l => l.event_code === 'USER-REGISTER' && l.actor_id === 'ext.con1'), 'USER-REGISTER audit log must be recorded');
 
   // 12c. 2FA Login OTP Challenge, Password-First Guard & Purpose Binding
-  const enableOtpPatch = await invokeCollectionsRoute('PATCH', '/api/v1/db/users/EXT_CON_1', 'U01', {
+  const enableOtpPatch = await invokeCollectionsRoute('PATCH', '/api/v1/db/users/ext.con1', 'admin', {
     otp_enabled: true
   });
   assert.strictEqual(enableOtpPatch.statusCode, 200);
@@ -1122,7 +1128,7 @@ async function runVerification() {
   const client1PreAuthToken1 = otpLoginChallenge.body.pre_auth_token;
 
   // Sanitized user doc must never leak pre-auth timestamps or challenge token hash
-  const extConSanitized = await invokeCollectionsRoute('GET', '/api/v1/db/users/EXT_CON_1', 'U01');
+  const extConSanitized = await invokeCollectionsRoute('GET', '/api/v1/db/users/ext.con1', 'admin');
   assert.strictEqual(extConSanitized.body.data.otp_password_verified_at, undefined);
   assert.strictEqual(extConSanitized.body.data.otp_password_verified_until, undefined);
   assert.strictEqual(extConSanitized.body.data.otp_challenge_token_hash, undefined);
@@ -1135,7 +1141,7 @@ async function runVerification() {
   assert.ok(String(otpRequestRes.body.masked_email || '').includes('@'), 'OTP request must return masked_email');
 
   // Purpose mismatch test 1: login_2fa OTP must NEVER be accepted by /api/auth/register-first-time
-  const loginOtpForMismatch = await notifier.createAndSendOtpChallenge(await db.getDoc('users', 'EXT_CON_1'), 'login_2fa', '127.0.0.1');
+  const loginOtpForMismatch = await notifier.createAndSendOtpChallenge(await db.getDoc('users', 'ext.con1'), 'login_2fa', '127.0.0.1');
   const mismatchRegisterRes = await invokeCiamReq('POST', '/api/auth/register-first-time', {
     headers: { 'x-forwarded-for': '127.0.0.1' },
     body: {
@@ -1181,7 +1187,7 @@ async function runVerification() {
   assert.ok(client1PreAuthToken2 && client1PreAuthToken2 !== client1PreAuthToken1, 'Each login transaction must generate a fresh pre_auth_token');
 
   // 2-Client Isolation Tests: Client 2 (even knowing valid OTP!) cannot hijack Client 1's login transaction
-  const freshOtp = await notifier.createAndSendOtpChallenge(await db.getDoc('users', 'EXT_CON_1'), 'login_2fa', '127.0.0.1');
+  const freshOtp = await notifier.createAndSendOtpChallenge(await db.getDoc('users', 'ext.con1'), 'login_2fa', '127.0.0.1');
 
   const client2NoTokenRes = await invokeCiamReq('POST', '/api/auth/otp/verify', {
     headers: { 'x-forwarded-for': '203.0.113.88' },
@@ -1218,7 +1224,7 @@ async function runVerification() {
   });
   assert.strictEqual(client1ReqOtpOk.statusCode, 200, 'Client 1 with valid pre_auth_token must be able to re-request OTP');
 
-  const freshOtp2 = await notifier.createAndSendOtpChallenge(await db.getDoc('users', 'EXT_CON_1'), 'login_2fa', '127.0.0.1');
+  const freshOtp2 = await notifier.createAndSendOtpChallenge(await db.getDoc('users', 'ext.con1'), 'login_2fa', '127.0.0.1');
   const otpVerifyOk = await invokeCiamReq('POST', '/api/auth/otp/verify', {
     headers: { 'x-forwarded-for': '127.0.0.1' },
     body: { identifier: 'ext.con1', otp_code: freshOtp2.otp_code, pre_auth_token: client1PreAuthToken2 }
@@ -1228,8 +1234,7 @@ async function runVerification() {
   assert.ok(/apex_session=[^;]+/.test(String(otpSetCookie)), 'Valid OTP verification must issue apex_session cookie');
 
   // Purpose mismatch test 2: register OTP on pending account must NEVER be accepted by /api/auth/otp/verify
-  const pendingRegUser = await invokeCollectionsRoute('POST', '/api/v1/db/users', 'U01', {
-    id: 'EXT_PURPOSE_REG',
+  const pendingRegUser = await invokeCollectionsRoute('POST', '/api/v1/db/users', 'admin', {
     name: 'Pending Purpose Check',
     username: 'ext.purpose.reg',
     email: 'purpose@contractor.co.th',
@@ -1246,21 +1251,21 @@ async function runVerification() {
 
   const reqRegOtpRes = await invokeCiamReq('POST', '/api/auth/otp/request', {
     headers: { 'x-forwarded-for': '127.0.0.1' },
-    body: { identifier: 'EXT_PURPOSE_REG', purpose: 'register' }
+    body: { identifier: 'ext.purpose.reg', purpose: 'register' }
   });
   assert.strictEqual(reqRegOtpRes.statusCode, 200, 'Requesting register OTP for pending user must succeed');
 
   const mismatchVerifyRes = await invokeCiamReq('POST', '/api/auth/otp/verify', {
     headers: { 'x-forwarded-for': '127.0.0.1' },
-    body: { identifier: 'EXT_PURPOSE_REG', otp_code: '123456' }
+    body: { identifier: 'ext.purpose.reg', otp_code: '123456' }
   });
   assert.strictEqual(mismatchVerifyRes.statusCode, 400, 'register OTP must be rejected on /api/auth/otp/verify');
   assert.strictEqual(mismatchVerifyRes.body.error, 'otp_purpose_mismatch');
 
   const otpLogs = await db.getAuditLogs(40);
-  assert.ok(otpLogs.some(l => l.event_code === 'OTP-SEND' && l.actor_id === 'EXT_CON_1'), 'OTP-SEND audit log must be recorded');
-  assert.ok(otpLogs.some(l => l.event_code === 'OTP-FAIL' && l.actor_id === 'EXT_CON_1'), 'OTP-FAIL audit log must be recorded');
-  assert.ok(otpLogs.some(l => l.event_code === 'OTP-VERIFY' && l.actor_id === 'EXT_CON_1'), 'OTP-VERIFY audit log must be recorded');
+  assert.ok(otpLogs.some(l => l.event_code === 'OTP-SEND' && l.actor_id === 'ext.con1'), 'OTP-SEND audit log must be recorded');
+  assert.ok(otpLogs.some(l => l.event_code === 'OTP-FAIL' && l.actor_id === 'ext.con1'), 'OTP-FAIL audit log must be recorded');
+  assert.ok(otpLogs.some(l => l.event_code === 'OTP-VERIFY' && l.actor_id === 'ext.con1'), 'OTP-VERIFY audit log must be recorded');
 
   // 12d. Telegram & Email Notification Settings & Test Endpoints
   const testTgSimRes = await invokeAdminCiamReq('POST', '/api/settings/notifications/test-telegram', { body: {} });
@@ -1303,7 +1308,7 @@ async function runVerification() {
       login_otp_external: false
     }
   });
-  await db.updateSystemSettings({ telegram_bot_token: '', smtp_password: '' }, 'U01');
+  await db.updateSystemSettings({ telegram_bot_token: '', smtp_password: '' }, 'admin');
 
   // 12e. SMTP Must Not Transmit Secrets Without TLS & Webhook Must Require HTTPS
   const net = require('net');
@@ -1354,14 +1359,14 @@ async function runVerification() {
     await new Promise(resolve => mockSmtpServer.close(resolve));
   }
 
-  await db.updateSystemSettings({ email_webhook_url: 'http://insecure.example.com/hook' }, 'U01');
+  await db.updateSystemSettings({ email_webhook_url: 'http://insecure.example.com/hook' }, 'admin');
   const insecureWebhookRes = await notifier.sendEmailNotification({
     to: 'target@example.com',
     subject: 'Secret OTP',
     text: 'OTP: 654321',
     forceTest: true
   });
-  await db.updateSystemSettings({ email_webhook_url: '' }, 'U01');
+  await db.updateSystemSettings({ email_webhook_url: '' }, 'admin');
   assert.strictEqual(insecureWebhookRes.ok, false, 'Non-HTTPS email webhook must be rejected');
   assert.strictEqual(insecureWebhookRes.status, 'failed');
   assert.ok(/TLS required|https/i.test(insecureWebhookRes.message), 'Webhook failure must report HTTPS/TLS requirement');
@@ -1406,7 +1411,7 @@ async function runVerification() {
         return origFetch(url, init);
       };
 
-      await db.updateSystemSettings({ email_webhook_url: targetUrl }, 'U01');
+      await db.updateSystemSettings({ email_webhook_url: targetUrl }, 'admin');
       const redirRes = await notifier.sendEmailNotification({
         to: 'target@example.com',
         subject: 'OTP',
@@ -1421,10 +1426,278 @@ async function runVerification() {
     assert.strictEqual(httpLeakedBody.includes('998877'), false, 'OTP secret must NEVER be leaked to redirected HTTP target');
   } finally {
     globalThis.fetch = origFetch;
-    await db.updateSystemSettings({ email_webhook_url: '' }, 'U01');
+    await db.updateSystemSettings({ email_webhook_url: '' }, 'admin');
     await new Promise(resolve => leakHttpServer.close(resolve));
   }
   console.log(' [OK] 3-Tier Users, 2-Client Pre-Auth Binding, Purpose Binding, SMTP/Webhook TLS & Redirect Guard verified');
+
+  // 13. CIAM Spec v2.16.0 Compliance, Canonical Username=UserID & Legacy U01 -> admin Migration
+  // 13a. Legacy U01 (even if previously edited to Patinun.T) -> canonical Local Admin ('admin')
+  const legacyMap = {
+    U01: {
+      id: 'U01',
+      uid: 'U01',
+      username: 'Patinun.T',
+      name: 'คุณปฏินันท์',
+      use_ad_auth: true,
+      password_hash: db.hashPassword('LegacyAdmin!2026'),
+      role: 'admin'
+    }
+  };
+  const migRes = db.migrateLegacyU01UserMap(legacyMap);
+  assert.strictEqual(migRes.mutated, true, 'Legacy U01 must trigger migration');
+  assert.strictEqual(migRes.users.U01, undefined, 'Legacy U01 entry must be removed after migration');
+  assert.ok(migRes.users.admin, 'Canonical admin entry must exist after migration');
+  assert.strictEqual(migRes.users.admin.id, 'admin');
+  assert.strictEqual(migRes.users.admin.uid, 'admin');
+  assert.strictEqual(migRes.users.admin.username, 'admin');
+  assert.strictEqual(migRes.users.admin.use_ad_auth, false, 'Canonical admin must be Local Admin (use_ad_auth=false)');
+  assert.strictEqual(
+    db.verifyPassword('LegacyAdmin!2026', migRes.users.admin.password_hash),
+    true,
+    'Migration must preserve existing password hash on admin'
+  );
+
+  // Create fresh AD account for Patinun.T with canonical id = uid = username = 'Patinun.T'
+  const patinunCreate = await invokeCollectionsRoute('POST', '/api/v1/db/users', 'admin', {
+    name: 'คุณปฏินันท์',
+    username: 'Patinun.T',
+    email: 'patinun.t@windowasia.co.th',
+    department: 'IT Security',
+    role: 'admin',
+    kind: 'internal',
+    projects: 'all',
+    use_ad_auth: true
+  });
+  assert.strictEqual(patinunCreate.statusCode, 201, 'Fresh AD user Patinun.T must be created cleanly');
+  assert.strictEqual(patinunCreate.body.id, 'Patinun.T');
+  assert.strictEqual(patinunCreate.body.data.uid, 'Patinun.T');
+  assert.strictEqual(patinunCreate.body.data.username, 'Patinun.T');
+  assert.strictEqual(patinunCreate.body.data.use_ad_auth, true);
+
+  // Primary Local Admin ('admin') cannot be deleted, deactivated, or renamed
+  const deleteAdminAttempt = await invokeCollectionsRoute('DELETE', '/api/v1/db/users/admin', 'admin');
+  assert.strictEqual(deleteAdminAttempt.statusCode, 403, 'Primary admin must not be deletable');
+  const renameAdminAttempt = await invokeCollectionsRoute('PATCH', '/api/v1/db/users/admin', 'admin', {
+    username: 'renamed_admin'
+  });
+  assert.strictEqual(renameAdminAttempt.statusCode, 403, 'Primary admin username must not be renamed');
+
+  // 13b. Clock-Skew-Proof Server-Signed HMAC Login Challenge (Spec v2.16.0 หมวด F.4)
+  const challengeProbe = await invokeCiamReq('GET', '/api/v1/auth/login-challenge');
+  assert.strictEqual(challengeProbe.statusCode, 200);
+  assert.strictEqual(challengeProbe.headers['Cache-Control'], 'no-store');
+  assert.ok(challengeProbe.body.challenge_token, 'login-challenge must return challenge_token');
+
+  const fastChallengeLogin = await invokeCiamReq('POST', '/api/auth/login', {
+    headers: { 'x-forwarded-for': '127.0.0.1' },
+    body: {
+      username: 'admin',
+      password: 'AdminStrongPass!999',
+      login_challenge: challengeProbe.body.challenge_token
+    }
+  });
+  assert.strictEqual(fastChallengeLogin.statusCode, 400, 'Immediate (<350ms) HMAC challenge submit must be rejected');
+  assert.strictEqual(fastChallengeLogin.body.code, 'BOT_TIMING_VIOLATION');
+
+  const cryptoMod = require('crypto');
+  const chSecret = process.env.APP_MASTER_KEY || 'apex_windowasia_iso27001_master_key_2026';
+  const expiredTs = Date.now() - 25 * 3600 * 1000;
+  const expiredNonce = 'deadbeef12345678';
+  const expiredSig = cryptoMod.createHmac('sha256', chSecret).update(`${expiredTs}.${expiredNonce}`).digest('hex');
+  const expiredLoginRes = await invokeCiamReq('POST', '/api/auth/login', {
+    headers: { 'x-forwarded-for': '127.0.0.1' },
+    body: {
+      username: 'admin',
+      password: 'AdminStrongPass!999',
+      login_challenge: `${expiredTs}.${expiredNonce}.${expiredSig}`
+    }
+  });
+  assert.strictEqual(expiredLoginRes.statusCode, 400);
+  assert.strictEqual(expiredLoginRes.headers['X-Challenge-Expired'], '1', 'Expired HMAC challenge must emit X-Challenge-Expired: 1');
+
+  const tamperedLoginRes = await invokeCiamReq('POST', '/api/auth/login', {
+    headers: { 'x-forwarded-for': '127.0.0.1' },
+    body: {
+      username: 'admin',
+      password: 'AdminStrongPass!999',
+      login_challenge: `${Date.now() - 2000}.${expiredNonce}.0000000000`
+    }
+  });
+  assert.strictEqual(tamperedLoginRes.statusCode, 400);
+  assert.strictEqual(tamperedLoginRes.headers['X-Challenge-Expired'], '1', 'Tampered HMAC challenge must emit X-Challenge-Expired: 1');
+
+  const validTs = Date.now() - 2000;
+  const validNonce = 'cafebabe12345678';
+  const validSig = cryptoMod.createHmac('sha256', chSecret).update(`${validTs}.${validNonce}`).digest('hex');
+  const validChallengeLogin = await invokeCiamReq('POST', '/api/auth/login', {
+    headers: { 'x-forwarded-for': '127.0.0.1' },
+    body: {
+      username: 'admin',
+      password: 'AdminStrongPass!999',
+      login_challenge: `${validTs}.${validNonce}.${validSig}`
+    }
+  });
+  assert.strictEqual(validChallengeLogin.statusCode, 200, 'Valid aged HMAC challenge must allow admin login');
+
+  const fastMonotonicRes = await invokeCiamReq('POST', '/api/auth/login', {
+    headers: { 'x-forwarded-for': '127.0.0.1' },
+    body: {
+      username: 'admin',
+      password: 'AdminStrongPass!999',
+      client_elapsed_ms: 120
+    }
+  });
+  assert.strictEqual(fastMonotonicRes.statusCode, 400, 'Monotonic fallback client_elapsed_ms < 350 must be rejected');
+
+  // 13c. Framework Version 2.16.0 Handshake, Group C Local Password Provisioning & Mandatory Audit IP
+  const ssoCfgRes = await invokeCiamReq('GET', '/api/auth/sso/config');
+  assert.strictEqual(ssoCfgRes.statusCode, 200);
+  assert.strictEqual(ssoCfgRes.body.framework_version, '2.16.0');
+  assert.strictEqual(ssoCfgRes.headers['X-CIAM-Framework-Version'], '2.16.0');
+
+  const dirAliasList = await invokeCiamReq('GET', '/api/directory/accounts', {
+    headers: { 'x-management-api-key': 'test_mgmt_key_123', 'x-forwarded-for': '157.173.219.153' }
+  });
+  assert.strictEqual(dirAliasList.statusCode, 200);
+  assert.strictEqual(dirAliasList.body.framework_version, '2.16.0');
+
+  const ciamLocalProvision = await invokeCiamReq('POST', '/api/v1/directory/accounts', {
+    headers: { 'x-management-api-key': 'test_mgmt_key_123', 'x-forwarded-for': '157.173.219.153' },
+    body: {
+      username: 'ciam.local.01',
+      full_name: 'CIAM Local Supplier',
+      email: 'local01@partner.co.th',
+      group_name: 'contractor',
+      use_ad_auth: false,
+      password: 'CiamInit!2026',
+      must_change_password: true
+    }
+  });
+  assert.strictEqual(ciamLocalProvision.statusCode, 201);
+  const ciamLocalLogin = await invokeCiamReq('POST', '/api/auth/login', {
+    headers: { 'x-forwarded-for': '127.0.0.1' },
+    body: {
+      username: 'ciam.local.01',
+      password: 'CiamInit!2026',
+      client_elapsed_ms: 1000
+    }
+  });
+  assert.strictEqual(ciamLocalLogin.statusCode, 200, 'CIAM-provisioned local account must login with initial password');
+  assert.strictEqual(ciamLocalLogin.body.must_change_password, true);
+
+  const recentAuditLogs = await db.getAuditLogs(50);
+  assert.ok(recentAuditLogs.length > 0);
+  assert.ok(
+    recentAuditLogs.every(l => typeof l.ip_address === 'string' && l.ip_address.trim().length > 0),
+    'Every audit log entry must contain a non-empty ip_address'
+  );
+
+  // 13d. Configurable Idle Timeout & TO-01 Audit Log (Spec v2.14.0-v2.15.0 หมวด H)
+  await db.updateSystemSettings({ ciam_idle_timeout_minutes: '15' }, 'admin');
+  const idleSessToken = 'idle_test_session_token';
+  const expiredIdlePayload = {
+    userId: 'admin',
+    uid: 'admin',
+    username: 'admin',
+    email: 'admin@windowasia.com',
+    authMethod: 'local',
+    authenticatedAt: new Date(Date.now() - 40 * 60 * 1000).toISOString(),
+    lastActivityAt: Date.now() - 20 * 60 * 1000, // 20 mins > 15 mins idle limit
+    expiresAt: Date.now() + 60 * 60 * 1000
+  };
+  rbac.ssoSessions.set(idleSessToken, expiredIdlePayload);
+  await db.saveSession(idleSessToken, expiredIdlePayload);
+
+  const idleReq = {
+    method: 'GET',
+    path: '/api/v1/bootstrap',
+    url: '/api/v1/bootstrap',
+    originalUrl: '/api/v1/bootstrap',
+    headers: { cookie: `apex_session=${idleSessToken}`, 'x-forwarded-for': '203.0.113.77' }
+  };
+  let idleStatus = 200;
+  let idleBody = null;
+  const idleHeaders = {};
+  const idleRes = {
+    setHeader(k, v) { idleHeaders[k] = v; },
+    status(c) { idleStatus = c; return this; },
+    json(b) { idleBody = b; return this; }
+  };
+  await new Promise((resolve, reject) => {
+    rbac.resolveRequestUser(idleReq, idleRes, err => {
+      if (err) return reject(err);
+      rbac.enforceApiAuthentication(idleReq, idleRes, () => resolve());
+      if (idleStatus === 401) resolve();
+    });
+  });
+  assert.strictEqual(idleStatus, 401, 'Idle-expired session must return 401');
+  assert.strictEqual(idleHeaders['X-Session-Expired'], 'idle_timeout');
+  assert.strictEqual(idleBody.reason, 'idle_timeout');
+  assert.strictEqual(rbac.ssoSessions.has(idleSessToken), false, 'Idle-expired session must be evicted from memory');
+  assert.strictEqual(await db.getSession(idleSessToken), null, 'Idle-expired session must be evicted from DB');
+  const to01Logs = await db.getAuditLogs(20);
+  assert.ok(to01Logs.some(l => l.event_code === 'TO-01' && l.ip_address === '203.0.113.77'), 'TO-01 audit log must record client IP');
+  await db.updateSystemSettings({ ciam_idle_timeout_minutes: '30' }, 'admin');
+
+  // 13e. Mandatory In-App System Blueprint (Spec v2.16.0 หมวด I)
+  const blueprintRouter = require('../app/src/security/blueprint');
+  const bpDir = blueprintRouter.resolveBlueprintDir();
+  const bpFiles = fs.readdirSync(bpDir).filter(f => f.endsWith('.md')).sort();
+  assert.strictEqual(bpFiles.length, 5, 'docs/blueprint/ must contain the 5 standard markdown files');
+  for (const f of bpFiles) {
+    const rawMd = fs.readFileSync(path.join(bpDir, f), 'utf8');
+    assert.strictEqual(/pbkdf2_sha256\$|sec_[A-Za-z0-9_]{8,}|AIzaSy[A-Za-z0-9_-]{10,}/.test(rawMd), false, `${f} must not contain secrets`);
+  }
+
+  async function invokeBlueprintReq(reqPath, userObj) {
+    return new Promise(resolve => {
+      const req = {
+        method: 'GET',
+        path: reqPath,
+        url: reqPath,
+        originalUrl: reqPath,
+        headers: { 'x-forwarded-for': '127.0.0.1' },
+        apexAuthenticated: Boolean(userObj),
+        apexUser: userObj
+      };
+      const res = {
+        statusCode: 200,
+        headers: {},
+        setHeader(k, v) { this.headers[k] = v; },
+        status(c) { this.statusCode = c; return this; },
+        json(b) { resolve({ statusCode: this.statusCode, headers: this.headers, body: b }); return this; },
+        send(b) { resolve({ statusCode: this.statusCode, headers: this.headers, body: b }); return this; }
+      };
+      blueprintRouter.handle(req, res, () => resolve({ statusCode: res.statusCode, headers: res.headers, body: null }));
+    });
+  }
+
+  const viewerBpRes = await invokeBlueprintReq('/api/v1/system/blueprint', { id: 'V01', role: 'viewer', permissions: ['view.proj'] });
+  assert.strictEqual(viewerBpRes.statusCode, 403, 'Non-admin viewer must receive 403 on System Blueprint API');
+  const adminBpRes = await invokeBlueprintReq('/api/v1/system/blueprint', { id: 'admin', username: 'admin', role: 'admin', permissions: ['users'] });
+  assert.strictEqual(adminBpRes.statusCode, 200, 'Admin must receive 200 on System Blueprint API');
+  assert.strictEqual(adminBpRes.body.sections.length, 5);
+  assert.ok(adminBpRes.body.sections.some(s => s.has_mermaid), 'Blueprint must include Mermaid diagrams');
+  const adminBpExport = await invokeBlueprintReq('/api/v1/system/blueprint/export', { id: 'admin', username: 'admin', role: 'admin', permissions: ['users'] });
+  assert.strictEqual(adminBpExport.statusCode, 200);
+  assert.ok(String(adminBpExport.headers['Content-Disposition'] || '').includes('APEX_SYSTEM_BLUEPRINT_'));
+
+  // 13f. AI Copilot v2.16.0 DLP Secret Redaction & Aliases
+  // Synthetic data only: the token pattern is assembled at runtime for this test.
+  const fixtureApiValue = 'synthetic fixture value, not a credential';
+  const fixtureToken = ['sec', 'fixture', '123456'].join('_');
+  const fixtureContext = { api_key: fixtureApiValue, token: fixtureToken, note: 'keep this context' };
+  const scrubbedSecrets = JSON.parse(copilot.sanitizeContextForPrivacy(JSON.stringify(fixtureContext)));
+  assert.deepStrictEqual(scrubbedSecrets, {
+    api_key: '[REDACTED_BY_DLP]',
+    token: '[REDACTED_SECRET_KEY]',
+    note: fixtureContext.note
+  }, 'DLP must redact both secret patterns and preserve ordinary context');
+  assert.strictEqual(copilot.ZERO_TRAINING_PRIVACY_HEADERS['X-No-Model-Training'], 'true');
+  assert.strictEqual(copilot.ZERO_TRAINING_PRIVACY_HEADERS['X-Data-Retention'], 'none');
+
+  console.log(' [OK] Spec v2.16.0 (admin migration, Username=ID, HMAC challenge, Idle Timeout TO-01, Blueprint & DLP) verified');
 
   console.log('=================================================================');
   console.log(' ✅ ALL LOCAL COMPILE & SECURITY/FINANCE CHECKS PASSED (0 ERRORS)');
