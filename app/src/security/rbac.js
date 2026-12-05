@@ -3,6 +3,18 @@
  * Enforces Window Asia Central IAM v2.9.0 & ISO/IEC 27001:2022 A.5.15 / A.5.18 Access Control
  */
 const db = require('../db/postgres');
+const { extractClientIp } = require('./headers');
+
+function isPrimaryAdminUser(userOrId) {
+  if (!userOrId) return false;
+  if (typeof userOrId === 'string') {
+    return userOrId.trim().toLowerCase() === 'admin';
+  }
+  const idKey = String(userOrId.id || '').trim().toLowerCase();
+  const uidKey = String(userOrId.uid || '').trim().toLowerCase();
+  const unameKey = String(userOrId.username || '').trim().toLowerCase();
+  return idKey === 'admin' || uidKey === 'admin' || unameKey === 'admin';
+}
 
 const PKEYS = [
   // Group 1: การขาย / เสนองาน
@@ -181,6 +193,48 @@ async function resolveRequestUser(req, res, next) {
       sessionData = null;
     }
 
+    // Sliding Idle Session Timeout (Spec v2.14.0-v2.15.0 หมวด H)
+    if (sessionData) {
+      const nowMs = Date.now();
+      const s = await db.getSystemSettings();
+      const idleMinutes = Math.max(1, Number(s.ciam_idle_timeout_minutes) || 30);
+      const idleLimitMs = idleMinutes * 60 * 1000;
+      const lastAct =
+        Number(sessionData.lastActivityAt) ||
+        new Date(sessionData.authenticatedAt || nowMs).getTime();
+
+      if (nowMs - lastAct > idleLimitMs) {
+        ssoSessions.delete(sessionToken);
+        await db.deleteSession(sessionToken);
+        req.apexSessionExpiredReason = 'idle_timeout';
+        if (res && typeof res.setHeader === 'function') {
+          res.setHeader('X-Session-Expired', 'idle_timeout');
+        }
+        await db
+          .insertAuditLog({
+            eventCode: 'TO-01',
+            actorId: sessionData.userId || 'unknown',
+            actorEmail: sessionData.email || '',
+            actorRole: sessionData.role || '',
+            ipAddress: extractClientIp(req),
+            targetResource: req.originalUrl || req.path || '/',
+            details: {
+              action: 'session_idle_timeout',
+              idle_minutes: idleMinutes,
+              user: sessionData.username || sessionData.userId
+            }
+          })
+          .catch(() => {});
+        sessionData = null;
+      } else {
+        sessionData.lastActivityAt = nowMs;
+        if (!sessionData._lastDbTouch || nowMs - sessionData._lastDbTouch > 60000) {
+          sessionData._lastDbTouch = nowMs;
+          db.touchSessionActivity(sessionToken, nowMs).catch(() => {});
+        }
+      }
+    }
+
     const trustGateway = process.env.TRUST_PROXY_AUTH_HEADERS === 'true';
     const gatewayUserId = trustGateway ? req.headers['x-user-id'] || '' : '';
     const gatewayEmail = trustGateway ? req.headers['x-user-email'] || '' : '';
@@ -267,6 +321,7 @@ const PUBLIC_API_PATHS = new Set([
   '/api/auth/session',
   '/api/auth/sso/config',
   '/api/auth/login',
+  '/api/v1/auth/login-challenge',
   '/api/auth/register-first-time',
   '/api/auth/otp/request',
   '/api/auth/otp/verify',
@@ -298,11 +353,23 @@ function enforceApiAuthentication(req, res, next) {
   if (
     PUBLIC_API_PATHS.has(candidate) ||
     candidate === '/api/v1/directory/accounts' ||
-    candidate.startsWith('/api/v1/directory/accounts/')
+    candidate.startsWith('/api/v1/directory/accounts/') ||
+    candidate === '/api/directory/accounts' ||
+    candidate.startsWith('/api/directory/accounts/')
   ) {
     return next();
   }
   if (!req.apexAuthenticated || !req.apexUser) {
+    if (req.apexSessionExpiredReason === 'idle_timeout') {
+      if (typeof res.setHeader === 'function') {
+        res.setHeader('X-Session-Expired', 'idle_timeout');
+      }
+      return res.status(401).json({
+        error: 'session_idle_timeout',
+        reason: 'idle_timeout',
+        message: 'เซสชันหมดอายุเนื่องจากไม่มีการใช้งานเกินระยะเวลาที่กำหนด (Idle Timeout) กรุณาเข้าสู่ระบบใหม่'
+      });
+    }
     return res.status(401).json({
       error: 'unauthenticated',
       message: 'กรุณาเข้าสู่ระบบก่อนใช้งาน (Authentication Required)'
@@ -535,6 +602,7 @@ module.exports = {
   COLLECTION_ACCESS_RULES,
   ssoSessions,
   parseCookies,
+  isPrimaryAdminUser,
   findMatchingUser,
   revokeUserSessions,
   computeEffectivePermissions,
