@@ -2,7 +2,7 @@
 
 > **Project:** **APEX** (`https://apex.windowasia.com`)
 > **Repository:** `https://github.com/ITWA-PCL/apex.git`
-> **Updated:** 2026-11-15 13:26 (+07:00)
+> **Updated:** 2026-12-05 15:05 (+07:00)
 > **Status Legend:** `[x]` Completed | `[/]` In Progress | `[ ]` Pending
 
 ---
@@ -42,6 +42,7 @@
 - [ ] **T2.8 [Track A]** ทดสอบเชื่อมต่อกับเซิร์ฟเวอร์ Central IAM จริง (`https://ciam.windowasia.com`) ด้วย Client ID & Secret จริงของบริษัท
 - [x] **T2.9 [Track A]** ยกระดับระบบ User Management, Authentication & Session Lifecycle ตามมาตรฐานสากลและ CIAM Spoke v2.9.0/v2.12.0 (Persistent Session `active_sessions`, Username Login & Break-Glass AD Gateway, Responsive Login Gate, Self-Service Password, Local User Provisioning + Complexity/Revocation/Status Lock, Group C/D Spec C.1/C.2/D.2)
 - [x] **T2.10 [Track A]** มาตรฐานบัญชี 3 ประเภท (`Internal · AD Only`, `Internal · Local`, `External · Local`), คำเชิญลงทะเบียนครั้งแรก (`USER-INVITE` / `USER-REGISTER`), ระบบ 2FA OTP (`OTP-SEND` / `OTP-VERIFY` / `OTP-FAIL`), และหน้าตั้งค่าแจ้งเตือน **Telegram Bot & Email / SMTP** (`NOTIFY-TELEGRAM` / `NOTIFY-EMAIL`) ตาม ISO/IEC 27001:2022 & CIAM Framework (`app/src/security/notifier.js`)
+- [x] **T2.11 [Track A]** ยกระดับสู่ **CIAM Spoke Spec v2.16.0** + Canonical `Username = User ID` & Migrate `U01` → `admin` (Local Admin): Server-Signed HMAC Login Challenge (`GET /api/v1/auth/login-challenge`), Configurable Idle Session Timeout (`TO-01` + Countdown Modal 60s), Mandatory `transaction_logs.ip_address NOT NULL`, Framework Version `2.16.0` Handshake, AI Copilot DLP/Aliases และ In-App System Blueprint (`Docs/blueprint/*.md` + `app/src/security/blueprint.js`)
 
 ---
 

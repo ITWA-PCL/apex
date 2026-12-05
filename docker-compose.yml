@@ -47,6 +47,7 @@ services:
         condition: service_healthy
     volumes:
       - apex_uploads:/usr/src/app/data
+      - ./Docs/blueprint:/usr/src/app/docs/blueprint:ro
     extra_hosts:
       - "host.docker.internal:host-gateway"
     networks:

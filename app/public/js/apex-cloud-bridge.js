@@ -64,7 +64,7 @@
           const id = String(doc.id || doc.code || doc.no || `d_${idx + 1}`);
           const normalized = { ...doc, id };
           if (col === 'users' && !normalized.uid) {
-            normalized.uid = id;
+            normalized.uid = normalized.username || id;
           }
           colMap[id] = normalized;
         });
@@ -263,7 +263,10 @@
     collection: col => ({
       doc: id => createDocRef(`${col}/${id}`),
       add: async body => {
-        const id = body.id || body.code || `d_${(++seqCounter).toString(36)}`;
+        const id =
+          col === 'users'
+            ? (body.username || body.id || body.code || `d_${(++seqCounter).toString(36)}`)
+            : (body.id || body.code || `d_${(++seqCounter).toString(36)}`);
         const map = ensureCollection(col);
         const record = { ...body, id };
         map[id] = sanitizeOptimisticRecord(col, record);
@@ -303,7 +306,7 @@
   const userAdapter = {
     id: async () => {
       await bootstrapCloudStore();
-      return currentUser?.uid || currentUser?.id || 'U01';
+      return currentUser?.username || currentUser?.uid || currentUser?.id || 'admin';
     },
     can: async () => {
       await bootstrapCloudStore();
@@ -315,10 +318,18 @@
     },
     profiles: async ids => {
       const usersMap = ensureCollection('users');
+      const userList = Object.values(usersMap);
       const out = {};
-      (ids || []).forEach(uid => {
-        const match = Object.values(usersMap).find(u => u.uid === uid || u.id === uid);
-        out[uid] = { name: match?.name || uid };
+      (ids || []).forEach(rawUid => {
+        const key = String(rawUid || '').trim().toLowerCase();
+        const match =
+          userList.find(
+            u =>
+              String(u.uid || '').trim().toLowerCase() === key ||
+              String(u.id || '').trim().toLowerCase() === key ||
+              String(u.username || '').trim().toLowerCase() === key
+          ) || (key === 'u01' ? userList.find(u => String(u.id || '').toLowerCase() === 'admin') : null);
+        out[rawUid] = { name: match?.name || rawUid };
       });
       return out;
     }

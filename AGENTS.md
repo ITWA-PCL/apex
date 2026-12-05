@@ -5,7 +5,7 @@
 > **Production Domain:** `https://apex.windowasia.com`
 > **Standard Local Workspace Path:** `D:\Python\APEX`
 > **CIAM Spoke App Code:** `apex`
-> **Security Standard:** ISO/IEC 27001:2022 & Window Asia Central IAM (CIAM) v2.9.0
+> **Security Standard:** ISO/IEC 27001:2022 & Window Asia Central IAM (CIAM) v2.16.0
 
 ---
 
@@ -17,6 +17,11 @@
 2. **`MEMORY.md`** — อ่านข้อตกลงการทำงาน เงื่อนไขทางธุรกิจ กฎเหล็กด้านความปลอดภัย และการตัดสินใจทางสถาปัตยกรรมทั้งหมด
 3. **`TASK.md`** — ตรวจสอบรายการงาน (Task List) สถานะงานปัจจุบัน และผู้รับผิดชอบ (Track A vs Track B)
 4. **`PRD.md`** — อ่านขอบเขตระบบ โครงสร้างข้อมูล 22 Collections, 10 เมนูหลัก, 7 ขั้นตอนตั้งค่าโครงการ, 8 ขั้นตอนติดตั้ง (`S1`–`S8`), 19 แบบฟอร์ม (`F-00`–`F-18`) และ 37 สิทธิ์การใช้งาน (RBAC)
+5. **`docs/blueprint/*.md`** — อ่านพิมพ์เขียวระบบปัจจุบันทั้ง 5 ไฟล์ (`01-architecture.md` ถึง `05-decisions-and-gotchas.md`) ก่อนตอบคำถามหรือแก้ไขโค้ดเสมอ
+
+> **กฎเหล็ก "No Doc, No Done" & Zero-Secrets (CIAM v2.16.0 หมวด I):**
+> - ทุกครั้งที่มีการเพิ่ม/แก้ไข API Route, Database Schema, Service, Function หรือ Business Flow ต้องอัปเดตไฟล์ที่เกี่ยวข้องใน `docs/blueprint/*.md` ให้ตรงกับโค้ดจริง 100% ก่อน `git commit`
+> - **ห้ามใส่ Secret Key, Password, Token หรือ Connection String จริงลงใน `docs/blueprint/*.md` เด็ดขาด** ให้ระบุเฉพาะชื่อตัวแปร Environment หรือชื่อคีย์ใน `system_settings`
 
 > **กฎตอนจบ Session และการส่งโค้ดขึ้น Git (Mandatory Pre-Push Local Compile & Session Close Protocol):**
 > 1. **ห้าม Push โค้ดที่ยังไม่ได้ Compile/Test บน Local เด็ดขาด:** หลังแก้ไขโค้ดทุกครั้ง ต้องรันตรวจสอบ Syntax, Dependency, และการ Build/Start บนเครื่อง Local (`node --check`, `npm test` / ทดสอบรันเซิร์ฟเวอร์ หรือ `docker build ./app`) จนมั่นใจว่า **ไม่มี Error 100%** ก่อนเสมอ
@@ -41,7 +46,8 @@
   - ระบบ Audit Trail (`transaction_logs`) ตามมาตรฐาน ISO/IEC 27001:2022 (A.8.15)
   - Docker, Nginx/Traefik, CI/CD, และระบบล้าง Cache อัตโนมัติรายสัปดาห์
 - **โฟลเดอร์ที่รับผิดชอบ (Track A — ห้าม Track B แก้ไข):**
-  - `app/src/security/` (`headers.js`, `rbac.js`, `ciam.js`, `copilot.js`)
+  - `app/src/security/` (`headers.js`, `rbac.js`, `ciam.js`, `copilot.js`, `notifier.js`, `blueprint.js`)
+  - `docs/blueprint/` (`01-architecture.md` – `05-decisions-and-gotchas.md`)
   - `app/src/db/` (`postgres.js`)
   - `app/public/js/ciam-admin-panel.js`, `app/public/js/apex-cloud-bridge.js`
   - `auth-proxy/`, `.github/workflows/`, `docker-compose.yml`, `scripts/`

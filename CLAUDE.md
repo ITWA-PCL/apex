@@ -62,6 +62,7 @@
    - `TASKS.md` (ดูรายการงานที่ค้างอยู่ในส่วนของ Track B)
    - `PRD.md` (ดูขอบเขตระบบ 10 เมนู, 7 Setup Steps, S1–S8, 19 แบบฟอร์ม F-00..F-18)
    - `AGENTS.md` (ดูกฎการแบ่งเขตโฟลเดอร์)
+   - `docs/blueprint/*.md` (พิมพ์เขียวระบบปัจจุบัน 5 หมวด — อ่านก่อนแก้โค้ดเสมอ)
 3. **ตรวจสอบว่าระบบรันอยู่หรือยัง และเปิดขึ้นบน Google Chrome:**
    - รันเซิร์ฟเวอร์ (`cd D:\Python\APEX\app && npm start`) แล้วเปิด Google Chrome ไปที่ `http://localhost:3000`:
      ```powershell
@@ -104,7 +105,8 @@
    ```powershell
    powershell -NoProfile -ExecutionPolicy Bypass -File "D:\Python\APEX\scripts\cleanup-cache.ps1"
    ```
-3. **อัปเดตเอกสารส่งมอบงานเสมอ:**
+3. **อัปเดตเอกสารส่งมอบงานและ System Blueprint ("No Doc, No Done") เสมอ:**
+   - หากมีการเพิ่มหรือแก้ไข API Route, Database Model, Service, Function หรือ Business Flow ต้องอัปเดต `docs/blueprint/*.md` ให้ตรงกับโค้ดจริง (ห้ามใส่ Secret/Password/Token จริงใน `docs/blueprint/`)
    - อัปเดตสถานะงานใน **`TASKS.md`** และ **`TASK.md`** ให้ตรงกัน
    - เขียนสรุปสิ่งที่ทำเสร็จในวันนี้ลงใน **`HANDOFF.md`** (ระบุวันที่ เวลา ผู้ส่งมอบ: CFO / Track B และก้าวต่อไป)
 4. **Commit, Push ขึ้นกิ่งของ CFO (`feat/flow-cfo`), และเปิดใบขออนุมัติ (Pull Request) อัตโนมัติ:**
