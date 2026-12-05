@@ -14,6 +14,12 @@
   const esc = v =>
     String(v ?? '').replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
 
+  function isPrimaryAdmin(u) {
+    if (!u) return false;
+    const k = String(typeof u === 'string' ? u : (u.id || u.username || '')).trim().toLowerCase();
+    return k === 'admin';
+  }
+
   const ROLE_TH = {
     admin: 'ผู้ดูแลระบบ',
     exec: 'ผู้บริหาร',
@@ -406,7 +412,21 @@
     }
 
     overlay.hidden = false;
-    const loginRenderTs = Date.now();
+    const mountPerf = typeof performance !== 'undefined' ? performance.now() : 0;
+    let loginChallengeToken = null;
+    async function refreshLoginChallenge() {
+      try {
+        const res = await fetch('/api/v1/auth/login-challenge', { cache: 'no-store' });
+        if (res.ok) {
+          const data = await res.json();
+          loginChallengeToken = data.challenge_token || null;
+        }
+      } catch (_) {}
+    }
+    refreshLoginChallenge();
+
+    const urlParams = new URLSearchParams(window.location.search || '');
+    const isIdleExpired = urlParams.get('reason') === 'idle_timeout';
     const ssoEnabled = Boolean(ssoConfig?.sso_enabled ?? sessionInfo?.ciam_enabled);
     const breakGlassActive = Boolean(ssoConfig?.break_glass_active ?? sessionInfo?.break_glass_enabled);
     const ssoBtnLabel = esc(
@@ -419,6 +439,15 @@
         <div class="apex-login-badge">🛡️ Window Asia Public Co., Ltd. · ISO/IEC 27001:2022</div>
         <h1>เข้าสู่ระบบ APEX</h1>
         <span class="sub">ระบบควบคุมงานติดตั้งประตู-หน้าต่าง (S1–S8) · <code>apex.windowasia.com</code></span>
+
+        ${
+          isIdleExpired
+            ? `<div class="apex-breakglass-banner">
+                 ⏱️ <strong>เซสชันหมดอายุ (Idle Timeout)</strong><br>
+                 เซสชันของคุณหมดอายุเนื่องจากไม่มีการใช้งานเกินระยะเวลาที่กำหนด กรุณาเข้าสู่ระบบใหม่อีกครั้ง
+               </div>`
+            : ''
+        }
 
         ${
           breakGlassActive
@@ -443,21 +472,21 @@
         }
 
         <form id="apexLocalLoginForm">
-          <!-- Layer 2: In-App Decoy Honeypot Trap (Spec v2.12.0 หมวด F.3) -->
+          <!-- Layer 2: In-App Decoy Honeypot Trap (Spec v2.16.0 หมวด F.3) -->
           <div style="position:absolute;left:-9999px;opacity:0;height:0;width:0;overflow:hidden;pointer-events:none;" aria-hidden="true" tabindex="-1">
             <input type="text" name="corporate_fax" id="apexLoginCorporateFax" tabindex="-1" autocomplete="off">
             <input type="text" name="security_honey" id="apexLoginSecurityHoney" tabindex="-1" autocomplete="off">
           </div>
 
-          <label class="apex-login-field">
-            <span>Username, อีเมล หรือ รหัสผู้ใช้งาน</span>
-            <input type="text" name="identifier" id="apexLoginIdentifier" placeholder="เช่น admin, somchai.p หรืออีเมลองค์กร" required autocomplete="username">
+          <label class="apex-login-field" for="username">
+            <span>Username / User ID (สำหรับ AD หรือ Local)</span>
+            <input type="text" name="username" id="username" placeholder="เช่น admin, Patinun.T, Chaiwat.N หรือ contractor01" required autocomplete="username">
           </label>
-          <label class="apex-login-field">
+          <label class="apex-login-field" for="password">
             <span>รหัสผ่าน (Password)</span>
             <div class="apex-pwd-wrap">
-              <input type="password" name="password" id="apexLoginPassword" value="" placeholder="กรอกรหัสผ่านของคุณ" required autocomplete="current-password">
-              <button type="button" class="apex-pwd-toggle" data-pwd-target="apexLoginPassword" aria-label="แสดงรหัสผ่าน">👁️</button>
+              <input type="password" name="password" id="password" value="" placeholder="กรอกรหัสผ่านของคุณ" required autocomplete="current-password">
+              <button type="button" class="apex-pwd-toggle" data-pwd-target="password" aria-label="แสดงรหัสผ่าน">👁️</button>
             </div>
           </label>
           <button type="submit" class="apex-login-submit" id="btnApexLoginSubmit">
@@ -496,7 +525,7 @@
     });
 
     overlay.querySelector('#btnOpenFirstTimeRegister')?.addEventListener('click', () => {
-      const currentId = overlay.querySelector('#apexLoginIdentifier')?.value || '';
+      const currentId = overlay.querySelector('#username')?.value || '';
       renderFirstTimeRegistrationModal({ username: currentId });
     });
 
@@ -511,31 +540,39 @@
       }
 
       try {
-        const identifier = overlay.querySelector('#apexLoginIdentifier')?.value || '';
-        const password = overlay.querySelector('#apexLoginPassword')?.value || '';
+        const usernameVal = overlay.querySelector('#username')?.value || '';
+        const password = overlay.querySelector('#password')?.value || '';
         const corporate_fax = overlay.querySelector('#apexLoginCorporateFax')?.value || undefined;
         const security_honey = overlay.querySelector('#apexLoginSecurityHoney')?.value || undefined;
+        const clientElapsedMs = mountPerf && typeof performance !== 'undefined'
+          ? Math.max(0, Math.round(performance.now() - mountPerf))
+          : undefined;
 
         const res = await fetch('/api/auth/login', {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify({
-            identifier,
+            username: usernameVal,
+            identifier: usernameVal,
             password,
             corporate_fax,
             security_honey,
-            form_render_ts: loginRenderTs
+            login_challenge: loginChallengeToken || undefined,
+            client_elapsed_ms: loginChallengeToken ? undefined : clientElapsedMs
           })
         });
         const out = await res.json();
         if (!res.ok) {
+          if (res.headers.get('X-Challenge-Expired') === '1') {
+            await refreshLoginChallenge();
+          }
           if (res.status === 403 && out.error === 'registration_required') {
             if (submitBtn) {
               submitBtn.disabled = false;
               submitBtn.textContent = 'เข้าสู่ระบบ (Sign In) →';
             }
             renderFirstTimeRegistrationModal({
-              username: out.username || identifier,
+              username: out.username || usernameVal,
               notice: out.message
             });
             return;
@@ -554,7 +591,7 @@
         if (out.otp_required) {
           overlay.hidden = true;
           renderLoginOtpModal(
-            out.identifier || identifier,
+            out.identifier || usernameVal,
             out.masked_email || '',
             () => {
               window.location.reload();
@@ -1117,9 +1154,9 @@
   function updateTopBar() {
     const topbar = document.getElementById('apex-topbar');
     if (!topbar) return;
-    const u = sessionInfo?.user || window.__APEX_USER__ || { name: 'ผู้ดูแลระบบ', role: 'admin', email: 'u01@windowasia.co.th' };
+    const u = sessionInfo?.user || window.__APEX_USER__ || { name: 'ผู้ดูแลระบบ', role: 'admin', email: 'admin@windowasia.com' };
     const dbMode = sessionInfo?.database_mode === 'postgresql' ? 'PostgreSQL 16 (ออนไลน์)' : 'Local Fallback';
-    const isLocalAuth = u.use_ad_auth === false || u.id === 'U01';
+    const isLocalAuth = u.use_ad_auth === false || isPrimaryAdmin(u);
 
     topbar.innerHTML = `
       <div class="apex-topbar-left">
@@ -1202,14 +1239,15 @@
     container.innerHTML = `
       <div class="phead">
         <div>
-          <h2>⚙️ ตั้งค่าระบบ & ความปลอดภัย (System Settings & Central IAM v2.9.0)</h2>
+          <h2>⚙️ ตั้งค่าระบบ & ความปลอดภัย (System Settings & Central IAM v${esc(s.framework_version || '2.16.0')})</h2>
           <div class="meta">
-            บริหารจัดการการเชื่อมต่อ Window Asia Central IAM (SSO), รหัสผ่านผู้ดูแลระบบ, AI Copilot และตรวจสอบ Audit Log ตามมาตรฐาน ISO/IEC 27001:2022
+            บริหารจัดการการเชื่อมต่อ Window Asia Central IAM (SSO), รหัสผ่านผู้ดูแลระบบ, Idle Timeout, AI Copilot และตรวจสอบ Audit Log ตามมาตรฐาน ISO/IEC 27001:2022
           </div>
         </div>
         <div class="row">
           <button type="button" class="btn sm" id="btnTestCiam">🔍 ทดสอบการเชื่อมต่อ OIDC</button>
           <button type="button" class="btn sm primary" id="btnSyncCiamNow">🔄 ซิงค์บัญชีผู้ใช้ทันที (Immediate Sync)</button>
+          <button type="button" class="btn sm" id="btnOpenBlueprintView">📐 System Blueprint (Admin)</button>
           <button type="button" class="btn sm ${s.break_glass_enabled ? 'danger' : ''}" id="btnToggleBreakGlass">
             ${s.break_glass_enabled ? '🚨 ปิดโหมดฉุกเฉิน Break-Glass' : '⚡ เปิดโหมดฉุกเฉิน Break-Glass (172.18.0.1:3100)'}
           </button>
@@ -1291,6 +1329,12 @@
               <label>อายุ Session สูงสุด (นาที / Session TTL)
                 <input type="number" name="ciam_session_ttl_minutes" min="15" max="10080" value="${Number(s.ciam_session_ttl_minutes || 480)}">
               </label>
+              <label>Idle Timeout (นาที — ตัดเซสชันเมื่อไม่ใช้งาน)
+                <input type="number" name="ciam_idle_timeout_minutes" min="1" max="1440" value="${Number(s.ciam_idle_timeout_minutes || 30)}">
+              </label>
+              <label>แจ้งเตือนก่อนตัดเซสชัน (วินาที / Warning)
+                <input type="number" name="ciam_idle_warning_seconds" min="10" max="300" value="${Number(s.ciam_idle_warning_seconds || 60)}">
+              </label>
               <label class="row" style="gap:8px;grid-column:1/-1;margin-top:4px">
                 <input type="checkbox" name="ciam_enabled" ${s.ciam_enabled ? 'checked' : ''} style="width:18px;height:18px">
                 <strong>เปิดใช้งานการล็อกอินผ่าน Central IAM SSO เป็นหลัก (Redirect ไปยัง ciam.windowasia.com)</strong>
@@ -1307,7 +1351,7 @@
               </div>
             </div>
             <div class="form-grid" style="margin-top:10px">
-              <label style="grid-column:1/-1">เปลี่ยนรหัสผ่านผู้ดูแลระบบหลัก (Primary Admin U01 Password — PBKDF2-SHA256)
+              <label style="grid-column:1/-1">เปลี่ยนรหัสผ่านผู้ดูแลระบบหลัก (Primary Local Admin: <code>admin</code> — PBKDF2-SHA256)
                 <input type="password" name="admin_local_password" placeholder="เว้นว่างไว้หากไม่ต้องการเปลี่ยนรหัสผ่าน">
               </label>
               <label class="row" style="gap:8px;grid-column:1/-1">
@@ -1326,10 +1370,13 @@
               <label>AI API Key (Zero-Training)
                 <input type="password" name="ai_api_key" placeholder="${s.ai_api_key_masked || 'เว้นว่างเพื่อใช้โหมดวิเคราะห์อัตโนมัติในระบบ'}">
               </label>
-              <label class="row" style="gap:8px;grid-column:1/-1">
-                <input type="checkbox" name="ai_copilot_enabled" ${s.ai_copilot_enabled ? 'checked' : ''} style="width:18px;height:18px">
-                <strong>เปิดใช้งานปุ่ม 🤖 AI วิเคราะห์โครงการ (Read-Only 100% · คัดกรอง PII อัตโนมัติ)</strong>
-              </label>
+              <div style="grid-column:1/-1;display:flex;align-items:center;justify-content:space-between;flex-wrap:wrap;gap:8px">
+                <label class="row" style="gap:8px">
+                  <input type="checkbox" name="ai_copilot_enabled" ${s.ai_copilot_enabled ? 'checked' : ''} style="width:18px;height:18px">
+                  <strong>เปิดใช้งานปุ่ม 🤖 AI วิเคราะห์โครงการ (Read-Only 100% · คัดกรอง PII อัตโนมัติ)</strong>
+                </label>
+                <button type="button" class="btn sm" id="btnTestAiKey">⚡ ทดสอบเชื่อมต่อ AI Key</button>
+              </div>
             </div>
           </div>
 
@@ -1546,9 +1593,242 @@
       }
     });
 
+    container.querySelector('#btnTestAiKey')?.addEventListener('click', async () => {
+      const msgEl = container.querySelector('#ciamStatusMsg');
+      if (msgEl) msgEl.textContent = 'กำลังทดสอบการเชื่อมต่อ AI Copilot...';
+      const res = await fetch('/api/settings/ai/test', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          base_url: form?.querySelector('[name=ai_provider_url]')?.value || undefined
+        })
+      });
+      const out = await res.json();
+      if (msgEl) msgEl.textContent = out.message || 'ทดสอบ AI Copilot เสร็จสิ้น';
+      if (typeof window.toast === 'function') window.toast(out.message || 'ทดสอบ AI Copilot เสร็จสิ้น');
+    });
+
+    container.querySelector('#btnOpenBlueprintView')?.addEventListener('click', () => {
+      renderBlueprintPanel(container);
+    });
+
     container.querySelector('#btnRefreshAuditLogs')?.addEventListener('click', async () => {
       await renderFullSettingsPage(container);
     });
+  }
+
+  function renderSafeMarkdownHtml(mdText) {
+    const lines = String(mdText || '').replace(/\r\n/g, '\n').split('\n');
+    let html = '';
+    let inCode = false;
+    let codeLang = '';
+    let codeBuf = [];
+    for (const line of lines) {
+      if (line.trim().startsWith('```')) {
+        if (!inCode) {
+          inCode = true;
+          codeLang = line.trim().slice(3).trim().toLowerCase();
+          codeBuf = [];
+        } else {
+          const codeEsc = esc(codeBuf.join('\n'));
+          if (codeLang === 'mermaid') {
+            html += `<div class="card" style="margin:10px 0;background:var(--surface-2)"><div class="sub mono" style="margin-bottom:6px">📊 Mermaid Diagram</div><pre class="mermaid mono" style="white-space:pre-wrap;font-size:12px;margin:0">${codeEsc}</pre></div>`;
+          } else {
+            html += `<pre style="background:#0b111b;color:#e2e8f0;padding:10px 12px;border-radius:8px;overflow-x:auto;font-size:12px"><code>${codeEsc}</code></pre>`;
+          }
+          inCode = false;
+          codeLang = '';
+          codeBuf = [];
+        }
+        continue;
+      }
+      if (inCode) {
+        codeBuf.push(line);
+        continue;
+      }
+      const t = line.trim();
+      if (!t) {
+        html += '<div style="height:6px"></div>';
+      } else if (t.startsWith('### ')) {
+        html += `<h4 style="margin:12px 0 4px">${esc(t.slice(4))}</h4>`;
+      } else if (t.startsWith('## ')) {
+        html += `<h3 style="margin:14px 0 6px;border-bottom:1px solid var(--line);padding-bottom:4px">${esc(t.slice(3))}</h3>`;
+      } else if (t.startsWith('# ')) {
+        html += `<h2 style="margin:6px 0 8px">${esc(t.slice(2))}</h2>`;
+      } else if (t.startsWith('- ') || t.startsWith('* ')) {
+        html += `<div style="padding-left:14px;margin:2px 0">• ${esc(t.slice(2))}</div>`;
+      } else if (t.startsWith('> ')) {
+        html += `<blockquote style="border-left:3px solid var(--accent);margin:6px 0;padding:4px 10px;color:var(--muted)">${esc(t.slice(2))}</blockquote>`;
+      } else {
+        html += `<p style="margin:4px 0;line-height:1.55">${esc(line)}</p>`;
+      }
+    }
+    return html;
+  }
+
+  async function renderBlueprintPanel(container) {
+    container.innerHTML = `<div class="card">กำลังโหลด System Blueprint (docs/blueprint/*.md)...</div>`;
+    try {
+      const res = await fetch('/api/v1/system/blueprint');
+      if (!res.ok) {
+        const err = await res.json().catch(() => ({}));
+        container.innerHTML = `<div class="card empty">${esc(err.message || 'เฉพาะผู้ดูแลระบบเท่านั้น')}</div>`;
+        return;
+      }
+      const data = await res.json();
+      const sections = Array.isArray(data.sections) ? data.sections : [];
+      let activeId = sections[0]?.id || '';
+      let query = '';
+
+      function draw() {
+        const filtered = query.trim()
+          ? sections.filter(s => (s.title + '\n' + s.content).toLowerCase().includes(query.trim().toLowerCase()))
+          : sections;
+        const current = filtered.find(s => s.id === activeId) || filtered[0] || null;
+        if (current) activeId = current.id;
+
+        container.innerHTML = `
+          <div class="phead">
+            <div>
+              <h2>📐 System Blueprint (Docs-as-Code · CIAM v${esc(data.framework_version || '2.16.0')})</h2>
+              <div class="meta">อัปเดตล่าสุด: ${data.last_updated_at ? new Date(data.last_updated_at).toLocaleString('th-TH') : '–'} · ${sections.length} หมวดเอกสาร (Zero Secrets)</div>
+            </div>
+            <div class="row">
+              <button type="button" class="btn sm" id="btnBpBack">← กลับหน้าตั้งค่าระบบ</button>
+              <a class="btn sm primary" href="/api/v1/system/blueprint/export" download>⬇️ Export .md</a>
+              <button type="button" class="btn sm" id="btnBpPrint">🖨️ พิมพ์ / Save PDF</button>
+            </div>
+          </div>
+          <div class="card" style="margin-bottom:12px">
+            <div class="row" style="justify-content:space-between;flex-wrap:wrap;gap:8px">
+              <div class="row" style="flex-wrap:wrap;gap:6px">
+                ${filtered.map(s => `<button type="button" class="btn sm ${s.id === activeId ? 'primary' : ''}" data-bp-sec="${esc(s.id)}">${esc(s.filename)}</button>`).join('') || '<span class="sub">ไม่พบหมวดที่ตรงกับคำค้นหา</span>'}
+              </div>
+              <input type="text" id="bpSearchInput" value="${esc(query)}" placeholder="ค้นหาใน System Blueprint..." style="width:240px">
+            </div>
+          </div>
+          <div class="card" id="bpDocBody">
+            ${
+              current
+                ? `<div class="sub mono" style="margin-bottom:8px">📄 ${esc(current.filename)} · ${current.line_count} บรรทัด ${current.has_mermaid ? '· 📊 มี Mermaid Diagram' : ''}</div>
+                   ${renderSafeMarkdownHtml(current.content)}`
+                : '<div class="empty">ไม่พบเนื้อหาที่ตรงกับคำค้นหา</div>'
+            }
+          </div>
+        `;
+
+        container.querySelector('#btnBpBack')?.addEventListener('click', () => renderFullSettingsPage(container));
+        container.querySelector('#btnBpPrint')?.addEventListener('click', () => window.print());
+        container.querySelectorAll('[data-bp-sec]').forEach(b => {
+          b.addEventListener('click', () => {
+            activeId = b.getAttribute('data-bp-sec');
+            draw();
+          });
+        });
+        const qInput = container.querySelector('#bpSearchInput');
+        qInput?.addEventListener('input', e => {
+          query = e.target.value;
+          const pos = e.target.selectionStart;
+          draw();
+          const nextQ = container.querySelector('#bpSearchInput');
+          if (nextQ) {
+            nextQ.focus();
+            nextQ.setSelectionRange(pos, pos);
+          }
+        });
+      }
+      draw();
+    } catch (_) {
+      container.innerHTML = `<div class="card empty">ไม่สามารถโหลด System Blueprint ได้</div>`;
+    }
+  }
+
+  let idleWatcherStarted = false;
+  function initIdleTimeoutWatcher() {
+    if (idleWatcherStarted || !sessionInfo?.authenticated) return;
+    idleWatcherStarted = true;
+
+    const idleTimeoutMinutes = Math.max(1, Number(sessionInfo.idle_timeout_minutes) || 30);
+    const warningSeconds = Math.max(10, Number(sessionInfo.idle_warning_seconds) || 60);
+    const idleLimitMs = idleTimeoutMinutes * 60 * 1000;
+    const warnThresholdMs = Math.max(5000, idleLimitMs - warningSeconds * 1000);
+
+    let lastActivityAt = Date.now();
+    let lastEventAt = 0;
+    let isWarnOpen = false;
+
+    const onActivity = () => {
+      const now = Date.now();
+      if (now - lastEventAt < 1500) return;
+      lastEventAt = now;
+      if (!isWarnOpen) {
+        lastActivityAt = now;
+      }
+    };
+
+    ['mousemove', 'mousedown', 'keydown', 'touchstart', 'scroll', 'click'].forEach(evt => {
+      window.addEventListener(evt, onActivity, { passive: true });
+    });
+
+    async function performIdleLogout() {
+      try {
+        sessionStorage.removeItem('actAs');
+      } catch (_) {}
+      try {
+        await fetch('/api/auth/sso/logout', { method: 'POST' });
+      } catch (_) {}
+      window.location.href = '/?reason=idle_timeout';
+    }
+
+    function showOrUpdateWarningModal(remSeconds) {
+      let modal = document.getElementById('apex-idle-warning-modal');
+      if (!modal) {
+        modal = document.createElement('div');
+        modal.id = 'apex-idle-warning-modal';
+        modal.className = 'apex-pwd-modal-overlay noprint';
+        modal.innerHTML = `
+          <div class="apex-pwd-modal-card">
+            <h2 style="margin:0 0 8px;font-size:16px;color:#fcd34d">⏱️ แจ้งเตือนไม่มีการใช้งานระบบ (Idle Timeout)</h2>
+            <p style="font-size:13px;color:#cbd5e1;line-height:1.55;margin:0 0 14px">
+              คุณไม่มีการใช้งานระบบมาระยะหนึ่ง ระบบจะออกจากระบบอัตโนมัติเพื่อความปลอดภัยในอีก
+              <strong id="apexIdleCountdown" style="color:#ff7b72;font-size:16px">${remSeconds}</strong> วินาที
+            </p>
+            <div style="display:flex;gap:8px;flex-wrap:wrap">
+              <button type="button" class="apex-sso-btn" id="btnExtendIdleSession" style="flex:1">✅ ขยายเวลาใช้งานต่อ</button>
+              <button type="button" class="apex-login-submit" id="btnLogoutNowIdle" style="flex:1;margin-top:0">🚪 ออกจากระบบทันที</button>
+            </div>
+          </div>
+        `;
+        document.body.appendChild(modal);
+        modal.querySelector('#btnExtendIdleSession')?.addEventListener('click', async () => {
+          lastActivityAt = Date.now();
+          isWarnOpen = false;
+          modal.remove();
+          await fetch('/api/auth/session/keepalive', { method: 'POST' }).catch(() => {});
+        });
+        modal.querySelector('#btnLogoutNowIdle')?.addEventListener('click', () => {
+          performIdleLogout();
+        });
+      }
+      const cdEl = modal.querySelector('#apexIdleCountdown');
+      if (cdEl) cdEl.textContent = String(remSeconds);
+    }
+
+    const timer = setInterval(() => {
+      const elapsed = Date.now() - lastActivityAt;
+      if (elapsed >= idleLimitMs) {
+        clearInterval(timer);
+        document.getElementById('apex-idle-warning-modal')?.remove();
+        performIdleLogout();
+      } else if (elapsed >= warnThresholdMs) {
+        isWarnOpen = true;
+        const rem = Math.max(0, Math.ceil((idleLimitMs - elapsed) / 1000));
+        showOrUpdateWarningModal(rem);
+      } else if (isWarnOpen) {
+        isWarnOpen = false;
+        document.getElementById('apex-idle-warning-modal')?.remove();
+      }
+    }, 1000);
   }
 
   // Group E: Read-Only In-App AI Copilot Floating Widget
@@ -1650,6 +1930,7 @@
     renderLoginOverlay();
     injectSidebarAndTopBar();
     initCopilotWidget();
+    initIdleTimeoutWatcher();
     const urlParams = new URLSearchParams(window.location.search || '');
     if (!sessionInfo?.authenticated && urlParams.has('register_token')) {
       renderFirstTimeRegistrationModal({

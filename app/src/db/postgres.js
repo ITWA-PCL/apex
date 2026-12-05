@@ -95,12 +95,17 @@ const DEFAULT_SYSTEM_SETTINGS = {
   ciam_allowed_ips: '157.173.219.153,172.18.0.1,127.0.0.1,::1',
   ciam_auto_provision_group: 'viewer',
   ciam_session_ttl_minutes: '480',
+  ciam_idle_timeout_minutes: '30',
+  ciam_idle_warning_seconds: '60',
   break_glass_enabled: 'false',
   break_glass_url: 'http://172.18.0.1:3100',
   ai_copilot_enabled: 'true',
+  ai_provider: 'openai',
   ai_provider_url: 'https://api.openai.com/v1/chat/completions',
   ai_api_key: '',
   ai_model_name: 'gpt-4o-mini',
+  ai_system_prompt: '',
+  ai_allow_mcp_tools: 'true',
   admin_password_hash: '',
   require_login: 'true',
   last_directory_sync_at: '',
@@ -119,6 +124,62 @@ const DEFAULT_SYSTEM_SETTINGS = {
   email_webhook_url: '',
   login_otp_external: 'false'
 };
+
+function buildPrimaryAdminRecord(existing = null) {
+  const preserved =
+    existing && typeof existing === 'object'
+      ? {
+          ...(existing.password_hash ? { password_hash: existing.password_hash } : {}),
+          ...(existing.password_changed_at ? { password_changed_at: existing.password_changed_at } : {}),
+          ...(existing.must_change_password !== undefined
+            ? { must_change_password: Boolean(existing.must_change_password) }
+            : {}),
+          ...(existing.phone ? { phone: existing.phone } : {}),
+          ...(existing.telegram_chat_id ? { telegram_chat_id: existing.telegram_chat_id } : {}),
+          ...(existing.otp_enabled !== undefined ? { otp_enabled: Boolean(existing.otp_enabled) } : {}),
+          ...(existing.createdAt ? { createdAt: existing.createdAt } : {}),
+          ...(existing.lastSeen ? { lastSeen: existing.lastSeen } : {}),
+          ...(existing.last_login_at ? { last_login_at: existing.last_login_at } : {})
+        }
+      : {};
+
+  return {
+    ...preserved,
+    id: 'admin',
+    uid: 'admin',
+    username: 'admin',
+    name: 'ผู้ดูแลระบบ (Local Admin)',
+    title: 'ผู้ดูแลระบบ (IT Security)',
+    department: 'IT Security',
+    email: 'admin@windowasia.com',
+    role: 'admin',
+    kind: 'internal',
+    use_ad_auth: false,
+    active: true,
+    is_active: true,
+    status_origin: 'LOCAL',
+    projects: 'all',
+    grant: [],
+    deny: []
+  };
+}
+
+function migrateLegacyU01UserMap(usersMap = {}) {
+  const target = usersMap && typeof usersMap === 'object' ? usersMap : {};
+  let mutated = false;
+  const legacyU01 = target.U01 || null;
+  if (legacyU01) {
+    if (!target.admin) {
+      target.admin = buildPrimaryAdminRecord(legacyU01);
+    }
+    delete target.U01;
+    mutated = true;
+  } else if (!target.admin) {
+    target.admin = buildPrimaryAdminRecord(null);
+    mutated = true;
+  }
+  return { users: target, mutated };
+}
 
 const connectionString =
   process.env.DATABASE_URL ||
@@ -197,13 +258,17 @@ async function initDatabase() {
             actor_id VARCHAR(128),
             actor_email VARCHAR(255),
             actor_role VARCHAR(64),
-            ip_address VARCHAR(64),
+            ip_address VARCHAR(64) NOT NULL DEFAULT '127.0.0.1 (SYSTEM)',
             target_resource VARCHAR(255),
             details JSONB NOT NULL DEFAULT '{}'::jsonb,
             created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
           );
+          UPDATE transaction_logs SET ip_address = '127.0.0.1 (SYSTEM)' WHERE ip_address IS NULL OR TRIM(ip_address) = '';
+          ALTER TABLE transaction_logs ALTER COLUMN ip_address SET DEFAULT '127.0.0.1 (SYSTEM)';
+          ALTER TABLE transaction_logs ALTER COLUMN ip_address SET NOT NULL;
           CREATE INDEX IF NOT EXISTS idx_tx_logs_created_at ON transaction_logs(created_at DESC);
           CREATE INDEX IF NOT EXISTS idx_tx_logs_event_code ON transaction_logs(event_code);
+          CREATE INDEX IF NOT EXISTS idx_tx_logs_ip ON transaction_logs(ip_address);
 
           CREATE TABLE IF NOT EXISTS active_sessions (
             session_id VARCHAR(128) PRIMARY KEY,
@@ -214,8 +279,10 @@ async function initDatabase() {
             auth_method VARCHAR(64) DEFAULT 'local',
             must_change_password BOOLEAN DEFAULT FALSE,
             authenticated_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+            last_activity_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
             expires_at TIMESTAMPTZ NOT NULL
           );
+          ALTER TABLE active_sessions ADD COLUMN IF NOT EXISTS last_activity_at TIMESTAMPTZ NOT NULL DEFAULT NOW();
           CREATE INDEX IF NOT EXISTS idx_active_sessions_user_id ON active_sessions(user_id);
         `);
 
@@ -251,31 +318,32 @@ async function initDatabase() {
           await client.query(`DELETE FROM system_settings WHERE setting_key = 'admin_local_password'`);
         }
 
-        // Ensure bootstrap primary admin U01 exists so initial login works before full dataset seed
-        await client.query(
-          `INSERT INTO apex_documents (collection, doc_id, data, updated_by)
-           VALUES ('users', 'U01', $1::jsonb, 'system-init')
-           ON CONFLICT (collection, doc_id) DO NOTHING`,
-          [
-            JSON.stringify({
-              id: 'U01',
-              uid: 'U01',
-              username: 'admin',
-              name: 'คุณปฏินันท์',
-              title: 'ผู้ดูแลระบบ (IT Security)',
-              department: 'IT Security',
-              email: 'u01@windowasia.co.th',
-              role: 'admin',
-              kind: 'internal',
-              use_ad_auth: true,
-              active: true,
-              status_origin: 'LOCAL',
-              projects: 'all',
-              grant: [],
-              deny: []
-            })
-          ]
+        // Migrate legacy U01 (even if previously edited to Patinun.T) -> canonical Local Admin ('admin')
+        const existingAdminRows = await client.query(
+          `SELECT doc_id, data FROM apex_documents
+           WHERE collection = 'users' AND doc_id IN ('U01', 'admin')`
         );
+        const u01Row = existingAdminRows.rows.find(r => r.doc_id === 'U01');
+        const adminRow = existingAdminRows.rows.find(r => r.doc_id === 'admin');
+        if (!adminRow) {
+          const canonicalAdmin = buildPrimaryAdminRecord(u01Row ? u01Row.data : null);
+          await client.query(
+            `INSERT INTO apex_documents (collection, doc_id, data, updated_by)
+             VALUES ('users', 'admin', $1::jsonb, 'system-init')
+             ON CONFLICT (collection, doc_id) DO NOTHING`,
+            [JSON.stringify(canonicalAdmin)]
+          );
+        }
+        if (u01Row) {
+          await client.query(
+            `DELETE FROM apex_documents WHERE collection = 'users' AND doc_id = 'U01'`
+          );
+          await client.query(
+            `UPDATE active_sessions
+             SET user_id = 'admin', uid = 'admin', username = 'admin'
+             WHERE LOWER(user_id) = 'u01' OR LOWER(COALESCE(uid, '')) = 'u01'`
+          );
+        }
         usePostgres = true;
         console.log('[DB] Connected to PostgreSQL (dept-db) and verified schema.');
         return true;
@@ -290,25 +358,21 @@ async function initDatabase() {
 
   console.warn('[DB] Falling back to local persistent JSON store (app/data/local-store.json).');
   loadFallbackStore();
-  if (!memoryStore.collections.users || !memoryStore.collections.users.U01) {
-    if (!memoryStore.collections.users) memoryStore.collections.users = {};
-    memoryStore.collections.users.U01 = {
-      id: 'U01',
-      uid: 'U01',
-      username: 'admin',
-      name: 'คุณปฏินันท์',
-      title: 'ผู้ดูแลระบบ (IT Security)',
-      department: 'IT Security',
-      email: 'u01@windowasia.co.th',
-      role: 'admin',
-      kind: 'internal',
-      use_ad_auth: true,
-      active: true,
-      status_origin: 'LOCAL',
-      projects: 'all',
-      grant: [],
-      deny: []
-    };
+  if (!memoryStore.collections.users) memoryStore.collections.users = {};
+  const migratedUsers = migrateLegacyU01UserMap(memoryStore.collections.users);
+  let migratedSessions = false;
+  if (memoryStore.active_sessions) {
+    for (const sess of Object.values(memoryStore.active_sessions)) {
+      if (sess && (String(sess.userId || '').toLowerCase() === 'u01' || String(sess.uid || '').toLowerCase() === 'u01')) {
+        sess.userId = 'admin';
+        sess.uid = 'admin';
+        sess.username = 'admin';
+        migratedSessions = true;
+      }
+    }
+  }
+  if (migratedUsers.mutated || migratedSessions) {
+    saveFallbackStore();
   }
   return false;
 }
@@ -423,17 +487,34 @@ async function deleteDoc(collection, docId) {
 
 // --- System Settings (Zero .env Dependency) ---
 
+let settingsCache = null;
+let settingsCacheExpiresAt = 0;
+
+function invalidateSettingsCache() {
+  settingsCache = null;
+  settingsCacheExpiresAt = 0;
+}
+
 async function getSystemSettings() {
+  if (settingsCache && Date.now() < settingsCacheExpiresAt) {
+    return { ...settingsCache };
+  }
   if (usePostgres) {
     const res = await pool.query('SELECT setting_key, setting_value FROM system_settings');
     const out = { ...DEFAULT_SYSTEM_SETTINGS };
     for (const r of res.rows) out[r.setting_key] = r.setting_value;
-    return out;
+    settingsCache = out;
+    settingsCacheExpiresAt = Date.now() + 15000;
+    return { ...out };
   }
-  return { ...DEFAULT_SYSTEM_SETTINGS, ...memoryStore.system_settings };
+  const out = { ...DEFAULT_SYSTEM_SETTINGS, ...memoryStore.system_settings };
+  settingsCache = out;
+  settingsCacheExpiresAt = Date.now() + 15000;
+  return { ...out };
 }
 
 async function updateSystemSettings(updates, actorId = 'admin') {
+  invalidateSettingsCache();
   if (usePostgres) {
     const client = await pool.connect();
     try {
@@ -473,10 +554,11 @@ async function insertAuditLog({
   actorId = 'anonymous',
   actorEmail = '',
   actorRole = '',
-  ipAddress = '',
+  ipAddress = '127.0.0.1 (SYSTEM)',
   targetResource = '',
   details = {}
 }) {
+  const safeIp = String(ipAddress || '').trim() || '127.0.0.1 (SYSTEM)';
   if (usePostgres) {
     await pool.query(
       `INSERT INTO transaction_logs
@@ -487,7 +569,7 @@ async function insertAuditLog({
         actorId,
         actorEmail,
         actorRole,
-        ipAddress,
+        safeIp,
         targetResource,
         JSON.stringify(details || {})
       ]
@@ -499,7 +581,7 @@ async function insertAuditLog({
       actor_id: actorId,
       actor_email: actorEmail,
       actor_role: actorRole,
-      ip_address: ipAddress,
+      ip_address: safeIp,
       target_resource: targetResource,
       details,
       created_at: new Date().toISOString()
@@ -535,6 +617,8 @@ async function saveSession(sessionId, sessionData = {}) {
   const expiresAtMs = Number(sessionData.expiresAt) || (Date.now() + 480 * 60 * 1000);
   const expiresIso = new Date(expiresAtMs).toISOString();
   const authIso = sessionData.authenticatedAt || new Date().toISOString();
+  const lastActivityAtMs = Number(sessionData.lastActivityAt) || Date.now();
+  const lastActivityIso = new Date(lastActivityAtMs).toISOString();
   const normalized = {
     userId: String(sessionData.userId || ''),
     uid: String(sessionData.uid || sessionData.userId || ''),
@@ -543,14 +627,15 @@ async function saveSession(sessionId, sessionData = {}) {
     authMethod: String(sessionData.authMethod || 'local'),
     mustChangePassword: Boolean(sessionData.mustChangePassword),
     authenticatedAt: authIso,
+    lastActivityAt: lastActivityAtMs,
     expiresAt: expiresAtMs
   };
 
   if (usePostgres) {
     await pool.query(
       `INSERT INTO active_sessions
-       (session_id, user_id, uid, username, email, auth_method, must_change_password, authenticated_at, expires_at)
-       VALUES ($1, $2, $3, $4, $5, $6, $7, $8::timestamptz, $9::timestamptz)
+       (session_id, user_id, uid, username, email, auth_method, must_change_password, authenticated_at, last_activity_at, expires_at)
+       VALUES ($1, $2, $3, $4, $5, $6, $7, $8::timestamptz, $9::timestamptz, $10::timestamptz)
        ON CONFLICT (session_id) DO UPDATE SET
          user_id = EXCLUDED.user_id,
          uid = EXCLUDED.uid,
@@ -558,6 +643,7 @@ async function saveSession(sessionId, sessionData = {}) {
          email = EXCLUDED.email,
          auth_method = EXCLUDED.auth_method,
          must_change_password = EXCLUDED.must_change_password,
+         last_activity_at = EXCLUDED.last_activity_at,
          expires_at = EXCLUDED.expires_at`,
       [
         sessionId,
@@ -568,6 +654,7 @@ async function saveSession(sessionId, sessionData = {}) {
         normalized.authMethod,
         normalized.mustChangePassword,
         authIso,
+        lastActivityIso,
         expiresIso
       ]
     );
@@ -583,7 +670,7 @@ async function getSession(sessionId) {
   if (!sessionId) return null;
   if (usePostgres) {
     const res = await pool.query(
-      `SELECT session_id, user_id, uid, username, email, auth_method, must_change_password, authenticated_at, expires_at
+      `SELECT session_id, user_id, uid, username, email, auth_method, must_change_password, authenticated_at, last_activity_at, expires_at
        FROM active_sessions
        WHERE session_id = $1`,
       [sessionId]
@@ -595,6 +682,10 @@ async function getSession(sessionId) {
       await deleteSession(sessionId);
       return null;
     }
+    const authIso = new Date(row.authenticated_at).toISOString();
+    const lastActMs = row.last_activity_at
+      ? new Date(row.last_activity_at).getTime()
+      : new Date(row.authenticated_at).getTime();
     return {
       userId: row.user_id,
       uid: row.uid || row.user_id,
@@ -602,7 +693,8 @@ async function getSession(sessionId) {
       email: row.email || '',
       authMethod: row.auth_method || 'local',
       mustChangePassword: Boolean(row.must_change_password),
-      authenticatedAt: new Date(row.authenticated_at).toISOString(),
+      authenticatedAt: authIso,
+      lastActivityAt: Number.isFinite(lastActMs) ? lastActMs : Date.now(),
       expiresAt: expiresAtMs
     };
   }
@@ -614,7 +706,28 @@ async function getSession(sessionId) {
     saveFallbackStore();
     return null;
   }
-  return sess;
+  return {
+    ...sess,
+    lastActivityAt: Number(sess.lastActivityAt) || new Date(sess.authenticatedAt || Date.now()).getTime()
+  };
+}
+
+async function touchSessionActivity(sessionId, nowMs = Date.now()) {
+  if (!sessionId) return false;
+  const ts = Number(nowMs) || Date.now();
+  if (usePostgres) {
+    await pool.query(
+      `UPDATE active_sessions SET last_activity_at = $2::timestamptz WHERE session_id = $1`,
+      [sessionId, new Date(ts).toISOString()]
+    );
+    return true;
+  }
+  if (memoryStore.active_sessions?.[sessionId]) {
+    memoryStore.active_sessions[sessionId].lastActivityAt = ts;
+    saveFallbackStore();
+    return true;
+  }
+  return false;
 }
 
 async function deleteSession(sessionId) {
@@ -684,10 +797,14 @@ module.exports = {
   deleteDoc,
   getSystemSettings,
   updateSystemSettings,
+  invalidateSettingsCache,
   insertAuditLog,
   getAuditLogs,
   saveSession,
   getSession,
+  touchSessionActivity,
   deleteSession,
-  deleteUserSessions
+  deleteUserSessions,
+  buildPrimaryAdminRecord,
+  migrateLegacyU01UserMap
 };
