@@ -223,15 +223,21 @@
 
 ## Latest Handoff Status (จุดพักงานล่าสุด — พร้อมกลับมาทำต่อได้ทันที)
 
-- **วันที่ / เวลาบันทึกส่งมอบ:** `2026-12-05 15:05 (+07:00)`
+- **วันที่ / เวลาบันทึกส่งมอบ:** `2026-12-08 16:41 (+07:00)`
 - **ผู้ส่งมอบงานล่าสุด:** Lead Security & Core Architect (คุณ — Track A ร่วมกับ Antigravity AI)
 - **ชื่อโปรเจกต์หลัก:** **APEX** (`https://apex.windowasia.com` — ระบบควบคุมงานติดตั้งประตู-หน้าต่าง)
 - **โฟลเดอร์หลักของโปรเจกต์บนเครื่อง Local (ทั้งเครื่องคุณและเครื่อง CFO):** **`D:\Python\APEX`**
 - **โฟลเดอร์ Production บน Hostinger VPS:** **`/var/www/Apex`**
 - **Git Remote ของบริษัท:** `https://github.com/ITWA-PCL/apex.git`
 - **Git Branch & Commit ล่าสุด:**
-  - Branch งาน Security ล่าสุดของคุณ (Track A): **`Sec1`** (เชื่อมกับ **Pull Request #8 (`https://github.com/ITWA-PCL/apex/pull/8`)** `Sec1` -> `main`, ซิงค์ `origin/main` ล่าสุดที่ `e1d1d5d` ไม่มี Conflict)
-  - **แพตช์ล่าสุดบน `Sec1` (CIAM v2.16.0 Compliance, Canonical `Username = User ID` & `U01` → `admin`):**
+  - Branch งาน Security รอบนี้ (Track A): **`feat/sec-account-expiry-2fa`** (แตกสาขาใหม่จาก `origin/main` ล่าสุด `b358950` — ไม่ดึงประวัติ `Sec1` ทั้งชุด และไม่ Merge PR #12; ส่งเป็น **Draft PR** เพื่อรอตรวจสอบ CI และทดสอบบน Staging ก่อน Merge/Deploy)
+  - **แพตช์บน `feat/sec-account-expiry-2fa` (`T2.12` — External Dual-Channel 2FA [TOTP + Email OTP], Account Expiry Date & Trusted Device 7–14 Days):**
+    - **Zero-Dependency TOTP & QR SVG Engine ([totp.js](file:///d:/Python/APEX/app/src/security/totp.js)):** RFC 6238 HMAC-SHA1 TOTP (Replay-Step Guard + AES-256-GCM Secret Encryption) และ Pure-JS ISO/IEC 18004 QR SVG Generator (Versions 1–10) โดยไม่เพิ่ม npm dependency
+    - **Dual-Channel 2FA Choice (`TOTP` + `Email OTP`):** ผู้ใช้ External/Local ที่ผูกแอป Authenticator แล้วสามารถสลับเลือกใช้ได้ทั้ง `totp` และ `email` บนหน้าจอยืนยัน 2FA และตั้งค่าช่องทางหลักได้ผ่าน Modal `🛡️ 2FA & อุปกรณ์` (`/api/auth/2fa/*`, `/api/auth/totp/*`, `/api/v1/users/:id/reset-totp`)
+    - **Account Expiry Date (`ACCOUNT-EXPIRED`):** กำหนดวันหมดอายุบัญชีตามสัญญา (`account_expires_at`) ตรวจบังคับทั้งตอน Login, OTP, Registration, SSO Callback และ Session Middleware ([rbac.js](file:///d:/Python/APEX/app/src/security/rbac.js), [ciam.js](file:///d:/Python/APEX/app/src/security/ciam.js), [collections-api.js](file:///d:/Python/APEX/app/src/workflow/collections-api.js)) พร้อมเตะ Session & Trusted Devices ทันทีเมื่อหมดอายุ
+    - **Trusted Device (7–14 วัน):** ตาราง `trusted_devices` ใน [postgres.js](file:///d:/Python/APEX/app/src/db/postgres.js) + HttpOnly Cookie `apex_trusted_device` (SHA-256 hashed, จำกัดช่วง 7–14 วัน) ข้ามเฉพาะขั้นตอน 2FA หลังตรวจรหัสผ่านผ่านแล้ว พร้อม Revoke อัตโนมัติเมื่อเปลี่ยนรหัสผ่าน/ปิด TOTP/หมดอายุ และ UI ใน [ciam-admin-panel.js](file:///d:/Python/APEX/app/public/js/ciam-admin-panel.js) & [index.html](file:///d:/Python/APEX/app/public/index.html)
+    - **Docs-as-Code & Tests:** อัปเดต [02-business-flows.md](file:///d:/Python/APEX/Docs/blueprint/02-business-flows.md)–[05-decisions-and-gotchas.md](file:///d:/Python/APEX/Docs/blueprint/05-decisions-and-gotchas.md) (Zero Secrets) และเพิ่ม **Section 14** ใน [verify-local.js](file:///d:/Python/APEX/scripts/verify-local.js)
+  - **แพตช์ก่อนหน้าบน `Sec1` (`f2c7c31` — CIAM v2.16.0 Compliance, Canonical `Username = User ID` & `U01` → `admin`):**
     - **Canonical `Username = User ID` & `U01` → `admin` Migration:** ย้ายบัญชีผู้ดูแลระบบเดิม `U01` (รวมกรณีที่เคยถูกแก้เป็น `Patinun.T`) เป็นบัญชี Local Admin มาตรฐาน `admin` (`id = uid = username = 'admin'`, `use_ad_auth: false`) โดยคง `password_hash` เดิมไว้ใน [postgres.js](file:///d:/Python/APEX/app/src/db/postgres.js) เพื่อเปิดทางให้สร้างผู้ใช้ `Patinun.T` (`use_ad_auth: true`) แยกเป็นบัญชี AD ส่วนตัวได้โดยตรง และบังคับ `id = uid = username` ใน [collections-api.js](file:///d:/Python/APEX/app/src/workflow/collections-api.js), [ciam.js](file:///d:/Python/APEX/app/src/security/ciam.js), [index.html](file:///d:/Python/APEX/app/public/index.html) และ [apex-cloud-bridge.js](file:///d:/Python/APEX/app/public/js/apex-cloud-bridge.js)
     - **Clock-Skew-Proof HMAC Login Challenge (v2.16.0 หมวด F.4–F.5):** เพิ่ม `GET /api/v1/auth/login-challenge` (`Cache-Control: no-store`), ตรวจสอบ `delta >= 350ms` + หมดอายุ 24 ชม. (`X-Challenge-Expired: 1`) + Monotonic fallback `client_elapsed_ms` และตั้ง `id="username"` / `autocomplete="username"` & `current-password` ใน [ciam-admin-panel.js](file:///d:/Python/APEX/app/public/js/ciam-admin-panel.js)
     - **Configurable Per-App Idle Timeout (v2.14.0–v2.15.0 หมวด H):** เพิ่ม `ciam_idle_timeout_minutes` (default `30`), `ciam_idle_warning_seconds` (default `60`), คอลัมน์ `last_activity_at` ใน `active_sessions`, Middleware ตรวจสอบใน [rbac.js](file:///d:/Python/APEX/app/src/security/rbac.js) (`401` + `X-Session-Expired: idle_timeout` + Audit `TO-01`), `POST /api/auth/session/keepalive` และ Warning Countdown Modal 60 วินาที
@@ -246,8 +252,8 @@
     - PR #6 (`8cb2bd4` -> Merged on `main` at `0c93d48`): Enterprise User Management, Persistent Session Store, Responsive Login UX, และ CIAM Group C/D Sync
     - PR #5 (`8477d45` -> Merged on `main` at `0eb5de6`): แก้ปัญหา CIAM Origin IP และ Production SSO Flow (`Chaiwat.N`)
   - Branch ของ CFO (Track B): `feat/flow-cfo`
-- **สถานะการทดสอบ (Local Compile & Verification บน Branch `Sec1`):**
-  - `node scripts/verify-local.js`: **ผ่านครบถ้วน 100% (`0 Errors`, Exit Code 0)** (รวม Section 13: CIAM v2.16.0, `U01`→`admin`, `Username = User ID`, HMAC Challenge, Idle Timeout `TO-01`, System Blueprint และ DLP)
+- **สถานะการทดสอบ (Local Compile & Verification บน Branch `feat/sec-account-expiry-2fa`):**
+  - `node scripts/verify-local.js`: **ผ่านครบถ้วน 100% (`0 Errors`, Exit Code 0)** (รวม Sections 1–14: CIAM v2.16.0, `U01`→`admin`, TOTP + Email OTP Dual 2FA, Account Expiry `ACCOUNT-EXPIRED`, และ Trusted Device 7–14 วัน)
 
 ---
 
@@ -294,20 +300,33 @@
    - **PR #8 Round 1 (`2e327ee`):** Fast-forward ซิงค์ `Sec1` กับ `origin/main` (`4994ba9..e1d1d5d`, 0 Conflicts); บังคับผ่าน Password ก่อนขอ/ใช้ 2FA OTP (`otp_password_verified_until`), ผูกวัตถุประสงค์ OTP อย่างเคร่งครัด (`400 otp_purpose_mismatch` ระหว่าง `'register'` กับ `'login_2fa'`, และ `403 already_registered` เมื่อบัญชีที่ Active แล้วขอ OTP ลงทะเบียน), บังคับ SMTP TLS/STARTTLS ก่อน `AUTH LOGIN`/`MAIL FROM`/`DATA` ใน `sendSmtpMail`, และบังคับให้ `email_webhook_url` ต้องเป็น `https://`
    - **PR #8 Round 2 (`fdb1980`):** ผูก Password Verification กับ 2FA OTP เข้ากับ Client/Transaction เดียวกันด้วย `pre_auth_token` สุ่ม 32-byte (`otp_challenge_token_hash` + HttpOnly Cookie `apex_otp_challenge` + `pre_auth_token` ใน JSON Response และ `renderLoginOtpModal`), ป้องกัน HTTPS Webhook Redirect แบบ `307`/`308` ฯลฯ ไปยัง `http://` ด้วย `redirect: 'manual'` ใน `sendEmailNotification` (`notifier.js`), ลบ `otp_challenge_token_hash` ออกจาก `sanitizeDocForResponse` (`rbac.js`), และเพิ่ม Integration Tests แยก 2 Clients (`Section 12c`) + ทดสอบ HTTPS `307`/`308` Redirect Leak Guard (`Section 12e`) ใน `scripts/verify-local.js`
 
+7. **ยกระดับมาตรฐาน Central IAM Spoke v2.16.0, ใช้ `Username` เป็น `User ID` และย้าย `U01` → `admin` (`f2c7c31` — `T2.11`):**
+   - **Canonical `Username = User ID` & `U01` → `admin`:** Auto-Migrate บัญชี `U01` (รวมกรณีที่เคยแก้เป็น `Patinun.T`) เป็น Local Admin มาตรฐาน `admin` (`id = uid = username = 'admin'`, `use_ad_auth: false`) โดยคง `password_hash` เดิมไว้ใน `app/src/db/postgres.js` และบังคับ `id = uid = username` ทั้งใน `collections-api.js`, `ciam.js`, `index.html`, `apex-cloud-bridge.js` เพื่อให้สร้างบัญชี AD `Patinun.T` แยกโดยตรงได้ทันที
+   - **Clock-Skew-Proof HMAC Login Challenge (หมวด F.4–F.5):** `GET /api/v1/auth/login-challenge` (`Cache-Control: no-store`), ตรวจ `delta >= 350ms` + หมดอายุ 24 ชม. (`X-Challenge-Expired: 1`) + Monotonic fallback `client_elapsed_ms` + Google Password Manager attributes (`id="username"`, `autocomplete="username"` / `current-password`)
+   - **Configurable Per-App Idle Timeout (หมวด H):** `ciam_idle_timeout_minutes` (default `30`), `ciam_idle_warning_seconds` (default `60`), `active_sessions.last_activity_at`, Middleware ใน `rbac.js` (`401` + `X-Session-Expired: idle_timeout` + Audit `TO-01`), `POST /api/auth/session/keepalive` และ Warning Countdown Modal 60 วินาที
+   - **v2.13.0–v2.15.0 Compliance & AI Copilot:** `framework_version: "2.16.0"` + Header `X-CIAM-Framework-Version`, Local Password Provisioning ใน `POST /api/v1/directory/accounts`, `transaction_logs.ip_address NOT NULL` + Index `idx_tx_logs_ip`, และ AI Copilot DLP + `GET/PUT /api/settings/ai`, `POST /api/settings/ai/test`, `POST /api/ai/chat`
+   - **Mandatory In-App System Blueprint (หมวด I):** สร้าง `Docs/blueprint/` 5 ไฟล์ (`01-architecture.md`–`05-decisions-and-gotchas.md`) พร้อม Mermaid Diagrams & Zero Secrets, Mount `./Docs/blueprint:/usr/src/app/docs/blueprint:ro` ใน `docker-compose.yml`, Admin-Only API `app/src/security/blueprint.js`, แท็บ System Blueprint ใน `#v-settings`, และกฎ "No Doc, No Done" ใน `AGENTS.md` / `CLAUDE.md`
+
+8. **ยกระดับระบบ External/Local 2FA (`TOTP` + `Email OTP`), `Account Expiry Date` และ `Trusted Device (7–14 วัน)` (`T2.12`):**
+   - Zero-Dependency RFC 6238 TOTP & Pure-JS QR SVG (`app/src/security/totp.js`), AES-256-GCM Secret Storage, Replay-Step Guard, Dual-Channel 2FA Switcher (`totp`/`email`)
+   - `account_expires_at` (`ACCOUNT-EXPIRED`) บนทุก Auth Entrypoint และ Session Middleware พร้อม Proactive Eviction
+   - `trusted_devices` Table & HttpOnly `apex_trusted_device` Cookie (Clamped 7–14 วัน, Auto-Revoke on Password Change/TOTP Reset/Expiry)
+
 ---
 
 ### 2. ก้าวต่อไปเมื่อกลับมาพัฒนาต่อ (Next Steps When Resuming)
 
 #### ส่วนของคุณ (Track A — Lead Security & Core Architect):
 1. **ติดตามการตรวจและอนุมัติ Pull Request #8 (`Sec1` -> `main`) ที่ `https://github.com/ITWA-PCL/apex/pull/8`:**
-   - รอผู้ตรวจ PR (พี่โอ๊ต / ทีมตรวจ) ตรวจสอบ Commit ล่าสุด **`fdb1980`** (`fdb19806658e6481ff6e36dea119d043a9fdaa88`) และผล GitHub Actions CI บน PR #8 แล้วอนุมัติ Merge เข้า `main` (**ห้าม Merge หรือ Deploy เองโดยไม่ได้รับคำสั่ง**)
-   - หากมีไฟล์ `HANDOFF.md` บนเครื่อง Local ที่เพิ่งบันทึกไว้ใน Session นี้ ให้พิจารณา Commit/Push หรืออัปเดตตามแผนการทำงานรอบถัดไปเมื่อกลับมาเริ่ม Session ใหม่
+   - รอผู้ตรวจ PR ตรวจสอบ Commit ล่าสุด **`f2c7c31`** (CIAM v2.16.0, `Username = User ID`, `U01` → `admin`) และผล GitHub Actions CI บน PR #8 แล้วอนุมัติ Merge เข้า `main` (**ห้าม Merge หรือ Deploy เองโดยไม่ได้รับคำสั่ง**)
+   - เมื่อกลับมาเริ่ม Session ใหม่ ให้ Commit/Push ไฟล์ `HANDOFF.md` ล่าสุดบนเครื่อง Local หรืออัปเดตตามงานรอบถัดไป
 2. **Deploy ขึ้น Hostinger VPS (`/var/www/Apex`) หลังได้รับอนุมัติและ Merge PR #8 เข้า `main`:**
    - รันคำสั่ง Deploy บน VPS `/var/www/Apex`:
      - หลัง Merge เข้า `main`: `cd /var/www/Apex` -> `git pull` -> `docker compose -p apex build apex-app` -> `docker compose -p apex up -d apex-app`
    - ฝั่ง **Central IAM (`/var/www/Ciam`)**: ตรวจสอบให้แน่ใจว่า **`web`** (`a10638c`) และ **`api`** (`051a7ac`) Deploy แล้วเช่นกัน
-3. **ทดสอบ End-to-End Integration & Staging/Production Verification:**
-   - ทดสอบ Flow SSO (`Chaiwat.N` via `https://ciam.windowasia.com/portal` และ Logout Redirect), Flow บัญชี 3 ประเภท (`Internal · AD Only`, `Internal · Local`, `External · Local`), First-Time Invite + Register OTP, 2FA Login OTP ข้ามเบราว์เซอร์/2 Clients, และการแจ้งเตือน Telegram Bot + SMTP STARTTLS + HTTPS Webhook บนระบบจริง (หมายเหตุ: ก่อนหน้านี้ผู้ตรวจแจ้งว่าได้ตรวจ Source และ CI บน `2e327ee` แล้ว แต่ยังไม่ได้รัน Integration Test กับระบบปลายทางจริง)
+3. **ตรวจสอบหลัง Deploy & ทดสอบ End-to-End Integration:**
+   - ตรวจยืนยัน Auto-Migration `U01` → `admin` (`use_ad_auth: false`) บนฐานข้อมูลจริง และสร้างบัญชี AD ส่วนตัว **`Patinun.T`** (`use_ad_auth: true`, `id = uid = username = 'Patinun.T'`) ใหม่อีกครั้ง
+   - ทดสอบ End-to-End บนระบบจริง: Flow SSO (`Chaiwat.N`, `Patinun.T` via `https://ciam.windowasia.com/portal` และ Logout Redirect), HMAC Login Challenge (`GET /api/v1/auth/login-challenge`), Configurable Idle Timeout & Warning Modal 60s (`TO-01`), System Blueprint Viewer/Export, `framework_version: 2.16.0`, บัญชี 3 ประเภท, First-Time Invite/OTP, 2FA OTP 2 Clients, และ Telegram/SMTP/HTTPS Webhook
 
 #### ส่วนของ CFO (Track B — Business Process Lead):
 1. ทำงานต่อเนื่องบน Branch `feat/flow-cfo` ในส่วนของ Flow หน้างาน S1–S8, สูตรการเงิน POC / Cashflow และแบบฟอร์มพิมพ์ `F-00` ถึง `F-18` (อย่าลืมซิงค์กับ `origin/main` ล่าสุดหลัง PR #8 Merge แล้วก่อนดำเนินการ)
@@ -315,6 +334,6 @@
 ---
 
 ### 3. ข้อควรระวัง / สิ่งที่บล็อกอยู่ (Blockers & Warnings)
-- **สถานะ PR #8:** โค้ดล่าสุด (รวม CIAM v2.16.0 & `U01`→`admin` / `Username = User ID`) Push ขึ้น `origin/Sec1` และอัปเดตบน PR #8 (`https://github.com/ITWA-PCL/apex/pull/8`) เรียบร้อยแล้ว **รอผู้ตรวจ PR ตรวจสอบและอนุมัติ Merge เข้า `main` ก่อน Deploy**
+- **สถานะ Draft PR (`feat/sec-account-expiry-2fa` -> `main`):** โค้ด `T2.12` (External TOTP/Email 2FA, Account Expiry & Trusted Device 7–14 วัน) แยกสร้างบนสาขาใหม่จาก `origin/main` (`b358950`) และเปิดเป็น **Draft PR** แทน PR #12 เพื่อรอผล GitHub Actions CI และทดสอบบน Staging (SSO, หน้า CFO, Account Expiry, Session Revocation) **ยังไม่ Merge หรือ Deploy**
 - **สถานะ Working Tree บนเครื่อง Local (`D:\Python\APEX`):**
   - มีไฟล์ **`Docs/TestQR-2026-10-29.xlsx`** ที่ยังเป็น Untracked File ใน Git (**ห้าม Stage หรือ Commit ไฟล์นี้**)

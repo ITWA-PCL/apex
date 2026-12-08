@@ -29,7 +29,7 @@ sequenceDiagram
     end
 ```
 
-## 2. Local Login, Clock-Skew-Proof HMAC Challenge & 2FA OTP Flow
+## 2. Local Login, Account Expiry, Dual-Channel 2FA (TOTP + Email OTP) & Trusted Device (7–14d)
 
 ```mermaid
 sequenceDiagram
@@ -37,24 +37,44 @@ sequenceDiagram
     participant UI as Login Overlay
     participant API as ciam.js
     participant DB as postgres.js
+    participant TOTP as totp.js
     participant Notify as notifier.js
 
     UI->>API: GET /api/v1/auth/login-challenge (no-store)
     API-->>UI: { challenge_token: "ts.nonce.hmac", min_elapsed_ms: 350 }
     User->>UI: Submit username + password
-    UI->>API: POST /api/auth/login (username, password, honeypots, login_challenge)
     API->>API: Layer 1 IP Rate Limit -> Layer 2 Honeypot -> Layer 3 HMAC Timing (>= 350ms)
     API->>DB: Lookup user by username/uid/email (case-insensitive)
-    alt AD User while SSO active
+    alt active === false
+        API-->>UI: 403 account_inactive (Log SSO-04)
+    else account_expires_at <= NOW()
+        API->>DB: Revoke sessions + trusted_devices -> Log ACCOUNT-EXPIRED
+        API-->>UI: 403 account_expired
+    else AD User while SSO active
         API-->>UI: 403 ad_sso_required (Log SSO-02)
-    else Local/External User with 2FA OTP enabled
-        API->>DB: Store otp_challenge_token_hash + 10m verified window
-        API->>Notify: Dispatch 6-digit OTP (Email TLS / Telegram)
-        API-->>UI: 200 { otp_required: true, pre_auth_token } + HttpOnly apex_otp_challenge
-        User->>UI: Enter 6-digit OTP
-        UI->>API: POST /api/auth/otp/verify (pre_auth_token + otp_code)
-        API->>DB: Issue session & clear challenge fields (Log OTP-VERIFY)
-    else Local User without OTP
+    else Local/External User with 2FA (TOTP or Email OTP)
+        alt Valid Trusted Device Cookie (apex_trusted_device, 7-14 days)
+            API->>DB: Verify SHA-256 tokenHash + touchTrustedDevice
+            API->>DB: Check 90-day password rotation -> issueSession (Log SSO-01)
+        else New or Untrusted Device
+            API->>DB: Store otp_challenge_token_hash + 10m verified window
+            opt Active Method is email
+                API->>Notify: Dispatch 6-digit OTP (Email TLS / Telegram)
+            end
+            API-->>UI: 200 { otp_required: true, method, available_methods: [totp, email], pre_auth_token } + HttpOnly apex_otp_challenge
+            User->>UI: Choose Authenticator (TOTP) or Email OTP + optional "Remember Device (7-14 days)"
+            UI->>API: POST /api/auth/otp/verify (pre_auth_token, otp_code, method, remember_device, trust_days)
+            alt method === 'totp'
+                API->>TOTP: Verify RFC 6238 code (AES-256-GCM secret + replay step guard)
+            else method === 'email'
+                API->>DB: Verify 6-digit Email OTP + purpose === 'login_2fa'
+            end
+            opt remember_device === true
+                API->>DB: Save trusted_devices (7-14d) + Set HttpOnly apex_trusted_device
+            end
+            API->>DB: Issue session & clear challenge fields (Log OTP-VERIFY)
+        end
+    else Local User without 2FA
         API->>DB: Check 90-day rotation (password_changed_at) -> issueSession (Log SSO-01)
     end
 ```
