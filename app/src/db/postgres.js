@@ -123,7 +123,7 @@ const DEFAULT_SYSTEM_SETTINGS = {
   smtp_from: 'APEX Security <noreply@windowasia.com>',
   email_webhook_url: '',
   login_otp_external: 'false',
-  trusted_device_enabled: 'true',
+  trusted_device_enabled: 'false',
   trusted_device_days: '14'
 };
 

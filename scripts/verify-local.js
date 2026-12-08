@@ -1878,8 +1878,44 @@ async function runVerification() {
   assert.strictEqual(totpLoginRes.body.otp_required, true);
   assert.strictEqual(totpLoginRes.body.method, 'totp');
   assert.deepStrictEqual(totpLoginRes.body.available_methods, ['totp', 'email']);
-  assert.strictEqual(totpLoginRes.body.trusted_device_enabled, true);
+  assert.strictEqual(totpLoginRes.body.trusted_device_enabled, false, 'Remember Device MUST default to disabled (fail-closed)');
   const totpPreAuth = totpLoginRes.body.pre_auth_token;
+
+  // When trusted_device_enabled is disabled (default) or missing, remember_device=true must NOT issue cookie
+  await db.updateDoc('users', 'ext.totp01', { totp_last_used_step: Math.floor(Date.now() / 30000) - 2 }, 'test');
+  const defaultOffVerifyRes = await invokeCiamReq('POST', '/api/auth/otp/verify', {
+    headers: { 'x-forwarded-for': '127.0.0.1' },
+    body: {
+      identifier: 'ext.totp01',
+      otp_code: totpMod.generateTotpCode(enrolledSecret),
+      method: 'totp',
+      pre_auth_token: totpPreAuth,
+      remember_device: true,
+      trust_days: 14
+    }
+  });
+  assert.strictEqual(defaultOffVerifyRes.statusCode, 200);
+  assert.strictEqual(defaultOffVerifyRes.body.trusted_device_issued, false, 'Remember Device disabled by default must NOT issue trusted cookie');
+  const defaultOffCookies = extractCookiesMap(defaultOffVerifyRes.headers);
+  assert.strictEqual(defaultOffCookies.apex_trusted_device, undefined, 'No apex_trusted_device cookie when disabled');
+
+  // Also test fail-closed when trusted_device_enabled setting is blank/unset
+  await db.updateSystemSettings({ trusted_device_enabled: '' }, 'admin');
+  const blankTdCfg = await invokeCiamReq('GET', '/api/auth/sso/config');
+  assert.strictEqual(blankTdCfg.body.trusted_device_enabled, false, 'Unset/blank trusted_device_enabled must fail closed to false');
+
+  // Enable Trusted Device explicitly for Trusted Device lifecycle tests, then re-login
+  await db.updateSystemSettings({ trusted_device_enabled: 'true' }, 'admin');
+  const totpLoginForTd = await invokeCiamReq('POST', '/api/auth/login', {
+    headers: { 'x-forwarded-for': '127.0.0.1' },
+    body: {
+      username: 'ext.totp01',
+      password: 'TotpPass!2026',
+      client_elapsed_ms: 1000
+    }
+  });
+  assert.strictEqual(totpLoginForTd.body.trusted_device_enabled, true);
+  const totpPreAuth2 = totpLoginForTd.body.pre_auth_token;
 
   // Replay of enrollment TOTP code in same step must fail
   const replayLoginOtp = await invokeCiamReq('POST', '/api/auth/otp/verify', {
@@ -1888,7 +1924,7 @@ async function runVerification() {
       identifier: 'ext.totp01',
       otp_code: enrollCode,
       method: 'totp',
-      pre_auth_token: totpPreAuth
+      pre_auth_token: totpPreAuth2
     }
   });
   assert.strictEqual(replayLoginOtp.statusCode, 401, 'Replayed TOTP code must be rejected');
@@ -1896,11 +1932,10 @@ async function runVerification() {
   // Switch on the fly to Email OTP using the SAME pre_auth_token
   const switchToEmailReq = await invokeCiamReq('POST', '/api/auth/otp/request', {
     headers: { 'x-forwarded-for': '127.0.0.1' },
-    body: { identifier: 'ext.totp01', purpose: 'login_2fa', pre_auth_token: totpPreAuth }
+    body: { identifier: 'ext.totp01', purpose: 'login_2fa', pre_auth_token: totpPreAuth2 }
   });
   assert.strictEqual(switchToEmailReq.statusCode, 200, 'TOTP user must be able to request Email OTP fallback during 2FA');
 
-  // Since enrollCode used current step (floor(now/30s)), simulate next step by adjusting stored totp_last_used_step to currentStep - 2:
   await db.updateDoc('users', 'ext.totp01', { totp_last_used_step: Math.floor(Date.now() / 30000) - 2 }, 'test');
   const currentTotpCode = totpMod.generateTotpCode(enrolledSecret);
 
@@ -1913,7 +1948,7 @@ async function runVerification() {
       identifier: 'ext.totp01',
       otp_code: currentTotpCode,
       method: 'totp',
-      pre_auth_token: totpPreAuth,
+      pre_auth_token: totpPreAuth2,
       remember_device: true,
       trust_days: 10
     }
@@ -2041,6 +2076,9 @@ async function runVerification() {
   assert.strictEqual(tdAfterPwChange.length, 0, 'Changing local password must auto-revoke all trusted devices');
   await db.updateDoc('users', 'ext.totp01', { password_hash: db.hashPassword('TotpPass!2026') }, 'test');
 
+  // Restore fail-closed default trusted_device_enabled = false after Trusted Device tests
+  await db.updateSystemSettings({ trusted_device_enabled: 'false' }, 'admin');
+
   // Admin reset TOTP
   const adminResetTotpRes = await invokeAdminCiamReq('POST', '/api/v1/users/ext.totp01/reset-totp');
   assert.strictEqual(adminResetTotpRes.statusCode, 200);
@@ -2048,68 +2086,96 @@ async function runVerification() {
   assert.strictEqual(afterAdminResetUser.totp_enabled, false);
   assert.strictEqual(afterAdminResetUser.totp_secret_enc, null);
 
-  // 14d. Account Expiry Date Enforcement (Login, OTP, Session Middleware & Admin Guard)
+  // 14d. Strict Calendar Validation & Account Expiry Non-Resurrection (2-Device Test)
   const adminExpiryAttempt = await invokeCollectionsRoute('PATCH', '/api/v1/db/users/admin', 'admin', {
     account_expires_at: '2025-01-01'
   });
   assert.strictEqual(adminExpiryAttempt.statusCode, 403, 'Primary admin must reject account_expires_at');
 
+  // Reject impossible calendar dates (no silent rollover to March 1 / May 1)
+  for (const badDate of ['2027-02-29', '2027-02-29T12:00:00Z', '2026-04-31', '2026-02-30', '2026-13-01']) {
+    const badDateRes = await invokeCollectionsRoute('PATCH', '/api/v1/db/users/ext.totp01', 'admin', {
+      account_expires_at: badDate
+    });
+    assert.strictEqual(badDateRes.statusCode, 400, `Impossible date ${badDate} must be rejected with 400`);
+    assert.strictEqual(badDateRes.body.error, 'invalid_expiry_date');
+  }
+  const leapYearRes = await invokeCollectionsRoute('PATCH', '/api/v1/db/users/ext.totp01', 'admin', {
+    account_expires_at: '2028-02-29'
+  });
+  assert.strictEqual(leapYearRes.statusCode, 200, 'Valid leap-year date 2028-02-29 must be accepted');
+
+  // 2-Device Session Non-Resurrection Test across Account Expiry -> Renewal:
+  // Device 1 & Device 2 both hold active sessions while account_expires_at is active;
+  // Account expires (Device 2 makes ZERO requests while expired);
+  // Admin renews account_expires_at to future date -> BOTH Device 1 & Device 2 old sessions MUST remain invalid!
+  const dev1Login = await invokeCiamReq('POST', '/api/auth/login', {
+    headers: { 'x-forwarded-for': '127.0.0.1' },
+    body: { username: 'ext.totp01', password: 'TotpPass!2026', client_elapsed_ms: 1000 }
+  });
+  assert.strictEqual(dev1Login.body.otp_required, true);
+  const dev1Otp = await notifier.createAndSendOtpChallenge(await db.getDoc('users', 'ext.totp01'), 'login_2fa', '127.0.0.1');
+  const dev1Verify = await invokeCiamReq('POST', '/api/auth/otp/verify', {
+    headers: { 'x-forwarded-for': '127.0.0.1' },
+    body: { identifier: 'ext.totp01', otp_code: dev1Otp.otp_code, method: 'email', pre_auth_token: dev1Login.body.pre_auth_token }
+  });
+  const dev1Sess = extractCookiesMap(dev1Verify.headers).apex_session?.value;
+  assert.ok(dev1Sess, 'Device 1 session must be issued');
+
+  const dev2Login = await invokeCiamReq('POST', '/api/auth/login', {
+    headers: { 'x-forwarded-for': '127.0.0.1' },
+    body: { username: 'ext.totp01', password: 'TotpPass!2026', client_elapsed_ms: 1000 }
+  });
+  const dev2Otp = await notifier.createAndSendOtpChallenge(await db.getDoc('users', 'ext.totp01'), 'login_2fa', '127.0.0.1');
+  const dev2Verify = await invokeCiamReq('POST', '/api/auth/otp/verify', {
+    headers: { 'x-forwarded-for': '127.0.0.1' },
+    body: { identifier: 'ext.totp01', otp_code: dev2Otp.otp_code, method: 'email', pre_auth_token: dev2Login.body.pre_auth_token }
+  });
+  const dev2Sess = extractCookiesMap(dev2Verify.headers).apex_session?.value;
+  assert.ok(dev2Sess, 'Device 2 session must be issued');
+
+  async function probeSessionAuth(sessToken, ip = '203.0.113.88') {
+    const req = {
+      method: 'GET',
+      path: '/api/v1/bootstrap',
+      url: '/api/v1/bootstrap',
+      originalUrl: '/api/v1/bootstrap',
+      headers: { cookie: `apex_session=${sessToken}`, 'x-forwarded-for': ip }
+    };
+    let status = 200;
+    let body = null;
+    const headers = {};
+    const res = {
+      setHeader(k, v) { headers[k] = v; },
+      status(c) { status = c; return this; },
+      json(b) { body = b; return this; }
+    };
+    await new Promise((resolve, reject) => {
+      rbac.resolveRequestUser(req, res, err => {
+        if (err) return reject(err);
+        rbac.enforceApiAuthentication(req, res, () => resolve());
+        if (status === 401) resolve();
+      });
+    });
+    return { status, body, headers };
+  }
+
+  // Both Device 1 and Device 2 work before expiry
+  assert.strictEqual((await probeSessionAuth(dev1Sess)).status, 200, 'Device 1 active before expiry');
+  assert.strictEqual((await probeSessionAuth(dev2Sess)).status, 200, 'Device 2 active before expiry');
+
+  // Simulate natural expiry (clock crosses account_expires_at without admin touching user doc yet)
   const pastIso = new Date(Date.now() - 3600 * 1000).toISOString();
   const futureDateStr = new Date(Date.now() + 30 * 86400 * 1000).toISOString().slice(0, 10);
+  await db.updateDoc('users', 'ext.totp01', { account_expires_at: pastIso }, 'clock-sim');
 
-  // Patching user to past account_expires_at proactively evicts active sessions
-  const expSessToken = 'expired_account_test_session';
-  const expSessPayload = {
-    userId: 'ext.totp01',
-    uid: 'ext.totp01',
-    username: 'ext.totp01',
-    email: 'totp01@contractor.co.th',
-    authMethod: 'local_credentials',
-    authenticatedAt: new Date().toISOString(),
-    lastActivityAt: Date.now(),
-    expiresAt: Date.now() + 3600 * 1000
-  };
-  rbac.ssoSessions.set(expSessToken, expSessPayload);
-  await db.saveSession(expSessToken, expSessPayload);
+  // Device 1 hits server while expired -> evicted (401 account_expired); Device 2 stays completely idle/unused!
+  const dev1ExpiredProbe = await probeSessionAuth(dev1Sess);
+  assert.strictEqual(dev1ExpiredProbe.status, 401, 'Expired account Device 1 session must return 401');
+  assert.strictEqual(dev1ExpiredProbe.headers['X-Session-Expired'], 'account_expired');
+  assert.strictEqual(dev1ExpiredProbe.body.error, 'account_expired');
 
-  const expireUserPatch = await invokeCollectionsRoute('PATCH', '/api/v1/db/users/ext.totp01', 'admin', {
-    account_expires_at: pastIso
-  });
-  assert.strictEqual(expireUserPatch.statusCode, 200);
-  assert.strictEqual(expireUserPatch.body.data.account_expired, true);
-  assert.strictEqual(rbac.ssoSessions.has(expSessToken), false, 'Expiring account must proactively evict active session');
-
-  // Also test runtime expiry while a session was still active (simulating clock crossing account_expires_at)
-  const runtimeExpToken = 'runtime_expired_account_session';
-  rbac.ssoSessions.set(runtimeExpToken, expSessPayload);
-  await db.saveSession(runtimeExpToken, expSessPayload);
-  const expReq = {
-    method: 'GET',
-    path: '/api/v1/bootstrap',
-    url: '/api/v1/bootstrap',
-    originalUrl: '/api/v1/bootstrap',
-    headers: { cookie: `apex_session=${runtimeExpToken}`, 'x-forwarded-for': '203.0.113.88' }
-  };
-  let expStatus = 200;
-  let expBody = null;
-  const expHeaders = {};
-  const expRes = {
-    setHeader(k, v) { expHeaders[k] = v; },
-    status(c) { expStatus = c; return this; },
-    json(b) { expBody = b; return this; }
-  };
-  await new Promise((resolve, reject) => {
-    rbac.resolveRequestUser(expReq, expRes, err => {
-      if (err) return reject(err);
-      rbac.enforceApiAuthentication(expReq, expRes, () => resolve());
-      if (expStatus === 401) resolve();
-    });
-  });
-  assert.strictEqual(expStatus, 401, 'Expired account session must return 401');
-  assert.strictEqual(expHeaders['X-Session-Expired'], 'account_expired');
-  assert.strictEqual(expBody.error, 'account_expired');
-
-  // Login & OTP request must return 403 account_expired
+  // Login & OTP request while expired must return 403 account_expired
   const accExpiredLoginRes = await invokeCiamReq('POST', '/api/auth/login', {
     headers: { 'x-forwarded-for': '127.0.0.1' },
     body: {
@@ -2132,13 +2198,35 @@ async function runVerification() {
   const expLogs = await db.getAuditLogs(20);
   assert.ok(expLogs.some(l => l.event_code === 'ACCOUNT-EXPIRED' && l.actor_id === 'ext.totp01'), 'ACCOUNT-EXPIRED audit log must be recorded');
 
-  // Extend expiry to future date -> login allowed again
+  // Now Admin extends expiry to future date -> BOTH old Device 1 AND unused Device 2 sessions MUST stay rejected!
   const extendPatch = await invokeCollectionsRoute('PATCH', '/api/v1/db/users/ext.totp01', 'admin', {
     account_expires_at: futureDateStr
   });
   assert.strictEqual(extendPatch.statusCode, 200);
   assert.strictEqual(extendPatch.body.data.account_expired, false);
 
+  assert.strictEqual((await probeSessionAuth(dev1Sess)).status, 401, 'Old Device 1 session MUST NOT resurrect after renewal');
+  assert.strictEqual((await probeSessionAuth(dev2Sess)).status, 401, 'Unused old Device 2 session MUST NOT resurrect after renewal');
+
+  // Even if an un-evicted stale session row existed from before sessions_invalidated_at, epoch guard rejects it
+  const staleEpochSess = 'stale_pre_renewal_session';
+  const staleEpochPayload = {
+    userId: 'ext.totp01',
+    uid: 'ext.totp01',
+    username: 'ext.totp01',
+    email: 'totp01@contractor.co.th',
+    authMethod: 'local_otp_2fa',
+    authenticatedAt: new Date(Date.now() - 60000).toISOString(),
+    lastActivityAt: Date.now(),
+    expiresAt: Date.now() + 3600 * 1000
+  };
+  rbac.ssoSessions.set(staleEpochSess, staleEpochPayload);
+  await db.saveSession(staleEpochSess, staleEpochPayload);
+  const staleEpochProbe = await probeSessionAuth(staleEpochSess);
+  assert.strictEqual(staleEpochProbe.status, 401, 'Pre-renewal session epoch must be rejected even if DB row survived');
+  assert.strictEqual(staleEpochProbe.headers['X-Session-Expired'], 'session_revoked');
+
+  // Fresh login after renewal requires MFA and succeeds cleanly after OTP verification
   const extendedLoginRes = await invokeCiamReq('POST', '/api/auth/login', {
     headers: { 'x-forwarded-for': '127.0.0.1' },
     body: {
@@ -2147,7 +2235,16 @@ async function runVerification() {
       client_elapsed_ms: 1000
     }
   });
-  assert.strictEqual(extendedLoginRes.statusCode, 200, 'Extending account_expires_at to future must allow login');
+  assert.strictEqual(extendedLoginRes.statusCode, 200, 'Extending account_expires_at to future must allow fresh login');
+  assert.strictEqual(extendedLoginRes.body.otp_required, true, 'Fresh login after renewal must still require MFA');
+  const freshMfaOtp = await notifier.createAndSendOtpChallenge(await db.getDoc('users', 'ext.totp01'), 'login_2fa', '127.0.0.1');
+  const freshMfaVerify = await invokeCiamReq('POST', '/api/auth/otp/verify', {
+    headers: { 'x-forwarded-for': '127.0.0.1' },
+    body: { identifier: 'ext.totp01', otp_code: freshMfaOtp.otp_code, method: 'email', pre_auth_token: extendedLoginRes.body.pre_auth_token }
+  });
+  assert.strictEqual(freshMfaVerify.statusCode, 200);
+  const freshSessAfterRenewal = extractCookiesMap(freshMfaVerify.headers).apex_session?.value;
+  assert.strictEqual((await probeSessionAuth(freshSessAfterRenewal)).status, 200, 'New session issued after renewal + MFA must work');
 
   console.log(' [OK] External 2FA (TOTP + Email OTP), Account Expiry & Trusted Device (7-14d) verified');
 

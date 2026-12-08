@@ -39,6 +39,7 @@ function sanitizeIncomingUserPayload(body = {}, existingDoc = null) {
   delete payload.totp_last_used_step;
   delete payload.totp_enabled;
   delete payload.totp_enrolled_at;
+  delete payload.sessions_invalidated_at;
 
   if (existingDoc) {
     if (existingDoc.totp_secret_enc) payload.totp_secret_enc = existingDoc.totp_secret_enc;
@@ -48,6 +49,7 @@ function sanitizeIncomingUserPayload(body = {}, existingDoc = null) {
     }
     if (existingDoc.totp_enabled !== undefined) payload.totp_enabled = Boolean(existingDoc.totp_enabled);
     if (existingDoc.totp_enrolled_at) payload.totp_enrolled_at = existingDoc.totp_enrolled_at;
+    if (existingDoc.sessions_invalidated_at) payload.sessions_invalidated_at = existingDoc.sessions_invalidated_at;
   }
 
   // If a plain password is supplied by admin, hash it server-side
@@ -58,6 +60,45 @@ function sanitizeIncomingUserPayload(body = {}, existingDoc = null) {
   }
   delete payload.password;
   return payload;
+}
+
+function isValidCalendarDate(y, mo, d) {
+  if (!Number.isInteger(y) || !Number.isInteger(mo) || !Number.isInteger(d)) return false;
+  if (y < 1970 || y > 2100 || mo < 1 || mo > 12 || d < 1 || d > 31) return false;
+  const utc = new Date(Date.UTC(y, mo - 1, d));
+  return utc.getUTCFullYear() === y && utc.getUTCMonth() === mo - 1 && utc.getUTCDate() === d;
+}
+
+function parseStrictAccountExpiry(rawValue) {
+  const rawExp = rawValue === null ? '' : String(rawValue || '').trim();
+  if (!rawExp) return { ok: true, value: null };
+
+  const dateOnly = /^(\d{4})-(\d{2})-(\d{2})$/.exec(rawExp);
+  if (dateOnly) {
+    const y = Number(dateOnly[1]);
+    const mo = Number(dateOnly[2]);
+    const d = Number(dateOnly[3]);
+    if (!isValidCalendarDate(y, mo, d)) return { ok: false };
+    const expMs = Date.parse(`${rawExp}T23:59:59+07:00`);
+    return Number.isFinite(expMs) ? { ok: true, value: new Date(expMs).toISOString() } : { ok: false };
+  }
+
+  const isoMatch = /^(\d{4})-(\d{2})-(\d{2})T(\d{2}):(\d{2})(?::(\d{2})(?:\.\d+)?)?(?:Z|[+-]\d{2}:\d{2})$/i.exec(
+    rawExp
+  );
+  if (isoMatch) {
+    const y = Number(isoMatch[1]);
+    const mo = Number(isoMatch[2]);
+    const d = Number(isoMatch[3]);
+    const hh = Number(isoMatch[4]);
+    const mi = Number(isoMatch[5]);
+    const ss = isoMatch[6] ? Number(isoMatch[6]) : 0;
+    if (!isValidCalendarDate(y, mo, d) || hh > 23 || mi > 59 || ss > 59) return { ok: false };
+    const expMs = Date.parse(rawExp);
+    return Number.isFinite(expMs) ? { ok: true, value: new Date(expMs).toISOString() } : { ok: false };
+  }
+
+  return { ok: false };
 }
 
 async function prepareUserMutation(req, res, targetId, existingDoc, rawBody = {}) {
@@ -98,24 +139,15 @@ async function prepareUserMutation(req, res, targetId, existingDoc, rawBody = {}
 
   let parsedAccountExpiresAt;
   if (rawBody.account_expires_at !== undefined) {
-    const rawExp = rawBody.account_expires_at === null ? '' : String(rawBody.account_expires_at).trim();
-    if (!rawExp) {
-      parsedAccountExpiresAt = null;
-    } else if (/^\d{4}-\d{2}-\d{2}$/.test(rawExp)) {
-      const expMs = Date.parse(`${rawExp}T23:59:59+07:00`);
-      if (!Number.isFinite(expMs)) {
-        res.status(400).json({ error: 'invalid_expiry_date', message: 'รูปแบบวันหมดอายุบัญชีไม่ถูกต้อง' });
-        return null;
-      }
-      parsedAccountExpiresAt = new Date(expMs).toISOString();
-    } else {
-      const expMs = Date.parse(rawExp);
-      if (!Number.isFinite(expMs)) {
-        res.status(400).json({ error: 'invalid_expiry_date', message: 'รูปแบบวันหมดอายุบัญชีไม่ถูกต้อง' });
-        return null;
-      }
-      parsedAccountExpiresAt = new Date(expMs).toISOString();
+    const parsedExp = parseStrictAccountExpiry(rawBody.account_expires_at);
+    if (!parsedExp.ok) {
+      res.status(400).json({
+        error: 'invalid_expiry_date',
+        message: 'วันหมดอายุบัญชีไม่ถูกต้อง (ไม่มีวันที่นี้ในปฏิทินหรือรูปแบบไม่ถูกต้อง)'
+      });
+      return null;
     }
+    parsedAccountExpiresAt = parsedExp.value;
   }
 
   if (existingDoc && existingDoc.is_status_locked === true && rawBody.force_override !== true) {
@@ -251,6 +283,21 @@ async function prepareUserMutation(req, res, targetId, existingDoc, rawBody = {}
   } else if (existingDoc?.account_expires_at) {
     payload.account_expires_at = existingDoc.account_expires_at;
   }
+
+  // Never allow pre-expiry or deactivated sessions to resurrect on renewal or reactivation
+  const wasExpiredBefore = Boolean(existingDoc && isAccountExpired(existingDoc));
+  const isNowInactive = payload.active === false || payload.is_active === false;
+  const wasInactiveBefore = Boolean(
+    existingDoc && (existingDoc.active === false || existingDoc.is_active === false)
+  );
+  const isExpiredNow = Boolean(
+    payload.account_expires_at &&
+      Number.isFinite(Date.parse(String(payload.account_expires_at))) &&
+      Date.now() >= Date.parse(String(payload.account_expires_at))
+  );
+  if (wasExpiredBefore || isExpiredNow || isNowInactive || wasInactiveBefore) {
+    payload.sessions_invalidated_at = new Date().toISOString();
+  }
   const hasEnrolledTotp = Boolean(payload.totp_enabled && payload.totp_secret_enc);
   if (rawBody.preferred_2fa_method !== undefined) {
     const pref = String(rawBody.preferred_2fa_method || '').trim().toLowerCase();
@@ -308,7 +355,9 @@ async function finalizeMutationSideEffects(
     const wasActive = prevDoc ? prevDoc.active !== false && prevDoc.is_active !== false : null;
     const isNowActive = saved.active !== false && saved.is_active !== false;
 
-    if (!isNowActive || isAccountExpired(saved)) {
+    const wasExpired = Boolean(prevDoc && isAccountExpired(prevDoc));
+    const isNowExpired = isAccountExpired(saved);
+    if (!isNowActive || isNowExpired || wasExpired || (wasActive === false && isNowActive)) {
       await revokeUserSessions(saved, { includeTrustedDevices: true });
     } else if (passwordUpdated) {
       await db.deleteUserTrustedDevices([saved.id, saved.uid, saved.username, saved.email]).catch(() => {});

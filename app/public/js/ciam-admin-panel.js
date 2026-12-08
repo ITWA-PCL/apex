@@ -866,7 +866,7 @@
         pre_auth_token: maybePreAuthToken || '',
         method: 'email',
         available_methods: ['email'],
-        trusted_device_enabled: true,
+        trusted_device_enabled: false,
         trusted_device_default_days: 14
       };
       onDone = maybeOnDone;
@@ -883,7 +883,7 @@
           : ['email'];
     let activeMethod = availableMethods.includes(info.method) ? info.method : availableMethods[0];
     let emailSentThisChallenge = activeMethod === 'email';
-    const tdEnabled = info.trusted_device_enabled !== false;
+    const tdEnabled = info.trusted_device_enabled === true;
     const tdDefaultDays = Math.min(14, Math.max(7, Number(info.trusted_device_default_days) || 14));
 
     let modal = document.getElementById('apex-login-otp-modal');
@@ -1793,7 +1793,7 @@
                 <strong>บังคับตรวจ 2FA (TOTP Authenticator / Email OTP) เมื่อผู้รับเหมา/ลูกค้า (External) เข้าสู่ระบบ</strong>
               </label>
               <label class="row" style="gap:8px">
-                <input type="checkbox" name="trusted_device_enabled" ${s.trusted_device_enabled !== false ? 'checked' : ''} style="width:18px;height:18px">
+                <input type="checkbox" name="trusted_device_enabled" ${s.trusted_device_enabled === true ? 'checked' : ''} style="width:18px;height:18px">
                 <strong>อนุญาตให้จดจำอุปกรณ์ที่เชื่อถือได้ (Trusted Device) หลังผ่าน 2FA</strong>
               </label>
               <label>จำนวนวันจดจำอุปกรณ์เริ่มต้น (7–14 วัน)

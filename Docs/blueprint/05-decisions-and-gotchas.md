@@ -18,7 +18,8 @@
 7. **ADR-07: Dual-Channel 2FA (TOTP + Email OTP), Account Expiry & Trusted Device (7–14 Days)**
    - External/Local users may enroll a zero-dependency RFC 6238 TOTP Authenticator (QR SVG generated locally, secret encrypted at rest with AES-256-GCM via `APP_MASTER_KEY`) and switch freely between `totp` and `email` during login 2FA without extra dependencies or SMS fees.
    - Contractor/External accounts support `account_expires_at` enforced on login, OTP, registration, SSO callback, and active session middleware (`ACCOUNT-EXPIRED`), automatically evicting sessions and trusted devices upon expiry.
-   - Trusted Device cookies (`apex_trusted_device`, HttpOnly, SHA-256 hashed in `trusted_devices`, clamped 7–14 days) bypass only the 2FA challenge after valid password verification, while automatically revoking on password change, TOTP disable/reset, account expiry, or deactivation.
+   - Trusted Device cookies (`apex_trusted_device`, HttpOnly, SHA-256 hashed in `trusted_devices`, clamped 7–14 days) are **disabled by default (`trusted_device_enabled: 'false'`, fail-closed when unset)** and require explicit admin enablement before allowing 2FA bypass after password verification; devices automatically revoke on password change, TOTP disable/reset, account expiry, or deactivation.
+   - Account expiry (`account_expires_at`) enforces strict calendar validation (rejecting non-existent dates such as `2027-02-29`), clamps issued session/trusted-device TTLs, tracks `sessions_invalidated_at`, and revokes ALL user sessions across all devices so pre-expiry or unused sessions cannot resurrect after renewal.
 
 ## 2. Critical Operational Gotchas
 
@@ -27,6 +28,7 @@
 - **Mandatory Client IP in `transaction_logs`:** Always extract the first IP from `X-Forwarded-For` via `extractClientIp(req)`, or `'127.0.0.1 (SYSTEM)'` for background/cron tasks.
 - **Delivery Fee Tax Rule:** Construction delivery charges (`delivery` / `dlv`) are **always VAT 0% (exempt)**.
 - **Retention Release (`F-17`):** Must lock against `allAccDate(project, team)` — never issue before 100% of a team's openings are accepted.
+- **Non-Destructive Rollback Policy:** Roll back application code first while preserving `trusted_devices` and `system_settings`. Because older code versions do not enforce `account_expires_at`, apply the compensating SQL control (`active = false` + `DELETE FROM active_sessions`) for any expiry-dependent accounts while running previous code.
 
 ## 3. Pre-Commit & "No Doc, No Done" Checklist
 

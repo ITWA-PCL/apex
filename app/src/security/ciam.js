@@ -295,10 +295,23 @@ function parseDeviceLabel(ua = '') {
   return `${browser} · ${os}`.slice(0, 120);
 }
 
-function buildTrustedDeviceCookie(req, deviceId, rawToken, trustDays = 14) {
+function clampExpiresAtToAccount(defaultExpiresAtMs, userRecord) {
+  if (!userRecord || isPrimaryAdminUser(userRecord) || !userRecord.account_expires_at) {
+    return defaultExpiresAtMs;
+  }
+  const accExpMs = Date.parse(String(userRecord.account_expires_at));
+  if (!Number.isFinite(accExpMs)) return defaultExpiresAtMs;
+  return Math.min(defaultExpiresAtMs, accExpMs);
+}
+
+function buildTrustedDeviceCookie(req, deviceId, rawToken, trustDays = 14, maxAgeSecondsOverride = null) {
   const days = clampTrustDays(trustDays, 14);
+  const maxAge =
+    Number.isFinite(maxAgeSecondsOverride) && maxAgeSecondsOverride > 0
+      ? Math.floor(maxAgeSecondsOverride)
+      : days * 86400;
   const secureFlag = isHttpsRequest(req) ? '; Secure' : '';
-  return `apex_trusted_device=${deviceId}.${rawToken}; Path=/; HttpOnly; SameSite=Lax; Max-Age=${days * 86400}${secureFlag}`;
+  return `apex_trusted_device=${deviceId}.${rawToken}; Path=/; HttpOnly; SameSite=Lax; Max-Age=${maxAge}${secureFlag}`;
 }
 
 function clearTrustedDeviceCookie(req) {
@@ -346,7 +359,9 @@ async function createTrustedDeviceForUser(req, userRecord, trustDays, clientIp) 
   const tokenHash = hashTrustedToken(rawToken);
   const ua = req.headers?.['user-agent'] || '';
   const deviceLabel = parseDeviceLabel(ua);
-  const expiresAt = Date.now() + days * 86400 * 1000;
+  const nowMs = Date.now();
+  const expiresAt = clampExpiresAtToAccount(nowMs + days * 86400 * 1000, userRecord);
+  const cookieMaxAgeSec = Math.max(1, Math.floor((expiresAt - nowMs) / 1000));
 
   await db.saveTrustedDevice({
     deviceId,
@@ -382,7 +397,7 @@ async function createTrustedDeviceForUser(req, userRecord, trustDays, clientIp) 
     deviceLabel,
     trustDays: days,
     expiresAt: new Date(expiresAt).toISOString(),
-    cookieHeader: buildTrustedDeviceCookie(req, deviceId, rawToken, days)
+    cookieHeader: buildTrustedDeviceCookie(req, deviceId, rawToken, days, cookieMaxAgeSec)
   };
 }
 
@@ -420,9 +435,13 @@ async function issueUserSession(
   { authMethod = 'local_credentials', mustChangePassword = false, settings = null, extraCookies = [] } = {}
 ) {
   const s = settings || (await db.getSystemSettings());
-  const nowIso = new Date().toISOString();
+  const nowMs = Date.now();
+  const invMs = userRecord.sessions_invalidated_at ? Date.parse(String(userRecord.sessions_invalidated_at)) : NaN;
+  const authMs = Number.isFinite(invMs) && invMs >= nowMs ? invMs + 1 : nowMs;
+  const nowIso = new Date(authMs).toISOString();
   const ttlMinutes = Math.max(5, Number(s.ciam_session_ttl_minutes) || 480);
-  const maxAgeSeconds = ttlMinutes * 60;
+  const expiresAt = clampExpiresAtToAccount(nowMs + ttlMinutes * 60 * 1000, userRecord);
+  const maxAgeSeconds = Math.max(1, Math.floor((expiresAt - nowMs) / 1000));
   const sessionId = crypto.randomBytes(32).toString('hex');
   const sessionPayload = {
     userId: userRecord.id,
@@ -431,8 +450,8 @@ async function issueUserSession(
     email: userRecord.email || `${String(userRecord.id).toLowerCase()}@windowasia.co.th`,
     authMethod,
     authenticatedAt: nowIso,
-    lastActivityAt: Date.now(),
-    expiresAt: Date.now() + maxAgeSeconds * 1000,
+    lastActivityAt: nowMs,
+    expiresAt,
     mustChangePassword: Boolean(mustChangePassword)
   };
   ssoSessions.set(sessionId, sessionPayload);
@@ -635,7 +654,7 @@ router.get('/api/settings/ciam-sso', async (req, res) => {
       smtp_from: s.smtp_from || 'APEX Security <noreply@windowasia.com>',
       email_webhook_url: s.email_webhook_url || '',
       login_otp_external: s.login_otp_external === 'true',
-      trusted_device_enabled: s.trusted_device_enabled !== 'false',
+      trusted_device_enabled: s.trusted_device_enabled === 'true',
       trusted_device_days: clampTrustDays(s.trusted_device_days, 14),
       database_mode: db.isUsingPostgres() ? 'postgresql' : 'local-fallback'
     });
@@ -878,7 +897,7 @@ router.get('/api/auth/session', async (req, res) => {
       app_domain: s.app_domain || 'https://apex.windowasia.com',
       idle_timeout_minutes: Math.max(1, Number(s.ciam_idle_timeout_minutes) || 30),
       idle_warning_seconds: Math.max(10, Number(s.ciam_idle_warning_seconds) || 60),
-      trusted_device_enabled: s.trusted_device_enabled !== 'false',
+      trusted_device_enabled: s.trusted_device_enabled === 'true',
       trusted_device_days: clampTrustDays(s.trusted_device_days, 14),
       framework_version: CIAM_FRAMEWORK_VERSION,
       database_mode: db.isUsingPostgres() ? 'postgresql' : 'local-fallback',
@@ -931,7 +950,7 @@ router.get('/api/auth/sso/config', async (req, res) => {
       ciam_base_url: s.ciam_issuer_url || 'https://ciam.windowasia.com',
       client_id: s.ciam_client_id || 'apex-spoke-client',
       idle_timeout_minutes: Math.max(1, Number(s.ciam_idle_timeout_minutes) || 30),
-      trusted_device_enabled: s.trusted_device_enabled !== 'false',
+      trusted_device_enabled: s.trusted_device_enabled === 'true',
       trusted_device_days: clampTrustDays(s.trusted_device_days, 14),
       login_button_label: 'เข้าสู่ระบบด้วย Window Asia SSO',
       fallback_ad_available: true
@@ -1138,7 +1157,7 @@ router.post('/api/auth/login', authRateLimiter, async (req, res) => {
         (isExternal && s.login_otp_external === 'true'));
 
     let trustedDeviceMatched = null;
-    if (requires2fa && s.trusted_device_enabled !== 'false') {
+    if (requires2fa && s.trusted_device_enabled === 'true') {
       trustedDeviceMatched = await verifyTrustedDeviceCookie(req, userRecord);
       if (trustedDeviceMatched) {
         await db.touchTrustedDevice(trustedDeviceMatched.deviceId, clientIp);
@@ -1188,7 +1207,7 @@ router.post('/api/auth/login', authRateLimiter, async (req, res) => {
         identifier: userRecord.username || userRecord.id,
         masked_email: maskedEmail,
         expires_at: challenge?.expires_at || pwdVerifiedUntil,
-        trusted_device_enabled: s.trusted_device_enabled !== 'false',
+        trusted_device_enabled: s.trusted_device_enabled === 'true',
         trusted_device_default_days: defaultTrustDays,
         trusted_device_min_days: 7,
         trusted_device_max_days: 14,
@@ -1811,7 +1830,7 @@ router.post('/api/auth/otp/verify', authRateLimiter, async (req, res) => {
 
     const extraCookies = [clearOtpChallengeCookie(req)];
     let trustedInfo = null;
-    if (remember_device === true && s.trusted_device_enabled !== 'false') {
+    if (remember_device === true && s.trusted_device_enabled === 'true') {
       const resolvedDays = clampTrustDays(trust_days, Number(s.trusted_device_days) || 14);
       trustedInfo = await createTrustedDeviceForUser(req, clearedUser, resolvedDays, clientIp);
       extraCookies.push(trustedInfo.cookieHeader);
@@ -1916,7 +1935,7 @@ router.get('/api/auth/2fa/status', async (req, res) => {
       preferred_2fa_method: userRecord.preferred_2fa_method || (hasTotp ? 'totp' : 'email'),
       available_methods: isAdUser ? [] : hasTotp ? ['totp', 'email'] : ['email'],
       account_expires_at: userRecord.account_expires_at || null,
-      trusted_device_enabled: s.trusted_device_enabled !== 'false',
+      trusted_device_enabled: s.trusted_device_enabled === 'true',
       trusted_device_days: clampTrustDays(s.trusted_device_days, 14),
       trusted_devices: devices.map(d => ({
         ...d,
@@ -2766,8 +2785,14 @@ async function handleSsoCallback(req, res) {
       userRecord.id
     );
 
+    const ssoNowMs = Date.now();
+    const ssoInvMs = userRecord.sessions_invalidated_at ? Date.parse(String(userRecord.sessions_invalidated_at)) : NaN;
+    const ssoAuthIso = new Date(
+      Number.isFinite(ssoInvMs) && ssoInvMs >= ssoNowMs ? ssoInvMs + 1 : ssoNowMs
+    ).toISOString();
     const ttlMinutes = Math.max(5, Number(s.ciam_session_ttl_minutes) || 480);
-    const maxAgeSeconds = ttlMinutes * 60;
+    const ssoExpiresAt = clampExpiresAtToAccount(ssoNowMs + ttlMinutes * 60 * 1000, userRecord);
+    const maxAgeSeconds = Math.max(1, Math.floor((ssoExpiresAt - ssoNowMs) / 1000));
     const sessionId = crypto.randomBytes(32).toString('hex');
     const sessionPayload = {
       userId: userRecord.id,
@@ -2776,9 +2801,9 @@ async function handleSsoCallback(req, res) {
       email: userRecord.email || verifiedEmail,
       authMethod: 'ciam_sso',
       mustChangePassword: false,
-      authenticatedAt: nowIso,
-      lastActivityAt: Date.now(),
-      expiresAt: Date.now() + maxAgeSeconds * 1000
+      authenticatedAt: ssoAuthIso,
+      lastActivityAt: ssoNowMs,
+      expiresAt: ssoExpiresAt
     };
     ssoSessions.set(sessionId, sessionPayload);
     await db.saveSession(sessionId, sessionPayload);

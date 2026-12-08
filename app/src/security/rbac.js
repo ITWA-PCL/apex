@@ -283,18 +283,13 @@ async function resolveRequestUser(req, res, next) {
       return next();
     }
 
-    // Account Expiry Guard: Evict session & trusted devices immediately once account_expires_at has passed
+    // Account Expiry Guard: Evict ALL sessions & trusted devices across every device once account_expires_at has passed
     if (isAccountExpired(matchedUser)) {
       if (sessionToken) {
         ssoSessions.delete(sessionToken);
         await db.deleteSession(sessionToken);
       }
-      await db.deleteUserTrustedDevices([
-        matchedUser.id,
-        matchedUser.uid,
-        matchedUser.username,
-        matchedUser.email
-      ]).catch(() => {});
+      await revokeUserSessions(matchedUser, { includeTrustedDevices: true }).catch(() => {});
       req.apexSessionExpiredReason = 'account_expired';
       if (res && typeof res.setHeader === 'function') {
         res.setHeader('X-Session-Expired', 'account_expired');
@@ -317,6 +312,25 @@ async function resolveRequestUser(req, res, next) {
       req.apexAuthenticated = false;
       req.apexUser = null;
       return next();
+    }
+
+    // Session Epoch Guard: Reject sessions issued at or before sessions_invalidated_at (prevents unused-device resurrection)
+    if (sessionData && matchedUser.sessions_invalidated_at) {
+      const invMs = Date.parse(String(matchedUser.sessions_invalidated_at));
+      const sessAuthMs = Date.parse(String(sessionData.authenticatedAt || ''));
+      if (Number.isFinite(invMs) && (!Number.isFinite(sessAuthMs) || sessAuthMs <= invMs)) {
+        if (sessionToken) {
+          ssoSessions.delete(sessionToken);
+          await db.deleteSession(sessionToken);
+        }
+        req.apexSessionExpiredReason = 'session_revoked';
+        if (res && typeof res.setHeader === 'function') {
+          res.setHeader('X-Session-Expired', 'session_revoked');
+        }
+        req.apexAuthenticated = false;
+        req.apexUser = null;
+        return next();
+      }
     }
 
     // Support "Act As" role testing header from frontend ONLY when real authenticated user is admin
@@ -423,6 +437,16 @@ function enforceApiAuthentication(req, res, next) {
         code: 'ACCOUNT-EXPIRED',
         reason: 'account_expired',
         message: 'บัญชีผู้ใช้งานของคุณหมดอายุการใช้งานแล้ว กรุณาติดต่อผู้ดูแลโครงการหรือผู้ดูแลระบบ'
+      });
+    }
+    if (req.apexSessionExpiredReason === 'session_revoked') {
+      if (typeof res.setHeader === 'function') {
+        res.setHeader('X-Session-Expired', 'session_revoked');
+      }
+      return res.status(401).json({
+        error: 'session_revoked',
+        reason: 'session_revoked',
+        message: 'เซสชันเดิมถูกเพิกถอนแล้ว กรุณาเข้าสู่ระบบใหม่และยืนยันตัวตนตามที่กำหนด'
       });
     }
     if (req.apexSessionExpiredReason === 'idle_timeout') {
