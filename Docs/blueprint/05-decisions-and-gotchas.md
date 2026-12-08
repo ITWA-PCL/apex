@@ -15,6 +15,11 @@
    - Password verification issues a random 32-byte `pre_auth_token` bound to `otp_challenge_token_hash` + HttpOnly `apex_otp_challenge` cookie; SMTP requires TLS/STARTTLS; email webhooks require `https://` with `redirect: 'manual'` rejecting 3xx redirects.
 6. **ADR-06: Track A vs Track B Modular Isolation**
    - Security/IAM upgrades live in `app/src/security/`, `app/src/db/postgres.js`, and `app/public/js/ciam-admin-panel.js`, preserving CFO business workflows (`app/src/workflow/`) and `install-tracker_26.html` UI fidelity.
+7. **ADR-07: Dual-Channel 2FA (TOTP + Email OTP), Account Expiry & Trusted Device (7–14 Days)**
+   - External/Local users may enroll a zero-dependency RFC 6238 TOTP Authenticator (QR SVG generated locally, secret encrypted at rest with AES-256-GCM via `APP_MASTER_KEY`) and switch freely between `totp` and `email` during login 2FA without extra dependencies or SMS fees.
+   - Contractor/External accounts support `account_expires_at` enforced on login, OTP, registration, SSO callback, and active session middleware (`ACCOUNT-EXPIRED`), automatically evicting sessions and trusted devices upon expiry.
+   - Trusted Device cookies (`apex_trusted_device`, HttpOnly, SHA-256 hashed in `trusted_devices`, clamped 7–14 days) are **disabled by default (`trusted_device_enabled: 'false'`, fail-closed when unset)** and require explicit admin enablement before allowing 2FA bypass after password verification; devices automatically revoke on password change, TOTP disable/reset, account expiry, or deactivation.
+   - Account expiry (`account_expires_at`) enforces strict calendar validation (rejecting non-existent dates such as `2027-02-29`), clamps issued session/trusted-device TTLs, tracks `sessions_invalidated_at`, and revokes ALL user sessions across all devices so pre-expiry or unused sessions cannot resurrect after renewal.
 
 ## 2. Critical Operational Gotchas
 
@@ -23,6 +28,12 @@
 - **Mandatory Client IP in `transaction_logs`:** Always extract the first IP from `X-Forwarded-For` via `extractClientIp(req)`, or `'127.0.0.1 (SYSTEM)'` for background/cron tasks.
 - **Delivery Fee Tax Rule:** Construction delivery charges (`delivery` / `dlv`) are **always VAT 0% (exempt)**.
 - **Retention Release (`F-17`):** Must lock against `allAccDate(project, team)` — never issue before 100% of a team's openings are accepted.
+- **Non-Destructive Rollback Runbook & Ongoing Expiry Control:**
+  1. **Roll back the entire PR #14** via the previous release image (`main` @ `b358950`) or full PR revert matching the actual merge strategy (`git revert -m 1 <merge_sha>` for merge commit, `git revert <squash_sha>` for squash, or reverting all commits of PR #14 in reverse order — **never** revert only a single follow-up commit such as `fa00fda`, which leaves earlier PR #14 changes active).
+  2. **Preserve schema and data:** Do **not** drop `trusted_devices` or delete `system_settings` keys as a normal rollback step.
+  3. **Read-Only Audit first (zero mutation):** Classify accounts having `account_expires_at` into `EXPIRED_NOW` (`<= NOW()`) vs `UPCOMING_EXPIRY` (`> NOW()`) and inspect their `active_sessions`.
+  4. **Exact Same Target Set (`WITH expired_targets`) in one atomic transaction:** Deactivate (`active = false`, `is_active = false`) and delete `active_sessions` **only for the exact same `EXPIRED_NOW` accounts** (`(data->>'account_expires_at')::timestamptz <= NOW()`), leaving accounts whose `account_expires_at > NOW()` untouched.
+  5. **Ongoing control while running old code:** Because older code does not enforce `account_expires_at`, run the same idempotent `expired_targets` sweep on a recurring schedule (e.g., hourly/daily cron or Admin check against `UPCOMING_EXPIRY`) until the fixed release is redeployed.
 
 ## 3. Pre-Commit & "No Doc, No Done" Checklist
 

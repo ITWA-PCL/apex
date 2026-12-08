@@ -427,6 +427,7 @@
 
     const urlParams = new URLSearchParams(window.location.search || '');
     const isIdleExpired = urlParams.get('reason') === 'idle_timeout';
+    const isAccountExpiredParam = urlParams.get('reason') === 'account_expired';
     const ssoEnabled = Boolean(ssoConfig?.sso_enabled ?? sessionInfo?.ciam_enabled);
     const breakGlassActive = Boolean(ssoConfig?.break_glass_active ?? sessionInfo?.break_glass_enabled);
     const ssoBtnLabel = esc(
@@ -439,6 +440,15 @@
         <div class="apex-login-badge">🛡️ Window Asia Public Co., Ltd. · ISO/IEC 27001:2022</div>
         <h1>เข้าสู่ระบบ APEX</h1>
         <span class="sub">ระบบควบคุมงานติดตั้งประตู-หน้าต่าง (S1–S8) · <code>apex.windowasia.com</code></span>
+
+        ${
+          isAccountExpiredParam
+            ? `<div class="apex-breakglass-banner">
+                 ⌛ <strong>บัญชีผู้ใช้งานหมดอายุการใช้งาน (Account Expired)</strong><br>
+                 บัญชีของคุณครบกำหนดอายุการใช้งานตามสัญญาแล้ว กรุณาติดต่อผู้ดูแลโครงการหรือผู้ดูแลระบบ
+               </div>`
+            : ''
+        }
 
         ${
           isIdleExpired
@@ -591,12 +601,13 @@
         if (out.otp_required) {
           overlay.hidden = true;
           renderLoginOtpModal(
-            out.identifier || usernameVal,
-            out.masked_email || '',
+            {
+              ...out,
+              identifier: out.identifier || usernameVal
+            },
             () => {
               window.location.reload();
-            },
-            out.pre_auth_token || ''
+            }
           );
           return;
         }
@@ -842,7 +853,39 @@
     });
   }
 
-  function renderLoginOtpModal(identifier, maskedEmail, onDone, preAuthToken = '') {
+  function renderLoginOtpModal(challengeOrId, maybeMaskedOrOnDone, maybeOnDone, maybePreAuthToken) {
+    let info;
+    let onDone;
+    if (challengeOrId && typeof challengeOrId === 'object') {
+      info = challengeOrId;
+      onDone = maybeMaskedOrOnDone;
+    } else {
+      info = {
+        identifier: challengeOrId,
+        masked_email: maybeMaskedOrOnDone || '',
+        pre_auth_token: maybePreAuthToken || '',
+        method: 'email',
+        available_methods: ['email'],
+        trusted_device_enabled: false,
+        trusted_device_default_days: 14
+      };
+      onDone = maybeOnDone;
+    }
+
+    const identifier = info.identifier || '';
+    const maskedEmail = info.masked_email || '';
+    const preAuthToken = info.pre_auth_token || '';
+    const availableMethods =
+      Array.isArray(info.available_methods) && info.available_methods.length
+        ? info.available_methods
+        : info.totp_enabled
+          ? ['totp', 'email']
+          : ['email'];
+    let activeMethod = availableMethods.includes(info.method) ? info.method : availableMethods[0];
+    let emailSentThisChallenge = activeMethod === 'email';
+    const tdEnabled = info.trusted_device_enabled === true;
+    const tdDefaultDays = Math.min(14, Math.max(7, Number(info.trusted_device_default_days) || 14));
+
     let modal = document.getElementById('apex-login-otp-modal');
     if (modal) modal.remove();
 
@@ -855,39 +898,97 @@
         <div class="apex-modal-head" style="margin-bottom:8px">
           <div style="display:flex;align-items:center;gap:8px">
             <span style="font-size:22px">🔐</span>
-            <h2 style="font-size:16px;font-weight:700;margin:0;color:#f0f6fc">ยืนยันตัวตน 2 ชั้นด้วยรหัส OTP</h2>
+            <h2 style="font-size:16px;font-weight:700;margin:0;color:#f0f6fc">ยืนยันตัวตน 2 ชั้น (2FA)</h2>
           </div>
           <button type="button" class="apex-modal-close" id="btnCancelLoginOtp">← กลับ</button>
         </div>
-        <p style="font-size:12px;color:#8b9bb0;margin:0 0 12px;line-height:1.5">
-          ระบบได้ส่งรหัส OTP 6 หลักสำหรับบัญชี <code>${esc(identifier)}</code> ไปยัง ${maskedEmail ? `<code>${esc(maskedEmail)}</code> และ ` : ''}Telegram แล้ว (มีอายุ 5 นาที)
-        </p>
+        ${
+          availableMethods.length > 1
+            ? `<div style="display:flex;gap:8px;margin-bottom:12px">
+                 <button type="button" class="btn sm" id="btnTab2faTotp" style="flex:1;justify-content:center">📱 Authenticator App</button>
+                 <button type="button" class="btn sm" id="btnTab2faEmail" style="flex:1;justify-content:center">✉️ Email OTP</button>
+               </div>`
+            : ''
+        }
+        <p id="apex2faMethodDesc" style="font-size:12px;color:#8b9bb0;margin:0 0 12px;line-height:1.5"></p>
         <div id="apexLoginOtpError" class="apex-login-error" hidden></div>
+        <div id="apexLoginOtpNotice" style="background:rgba(63,185,80,0.12);border:1px solid rgba(63,185,80,0.45);color:#7ee787;padding:8px 10px;border-radius:8px;font-size:12px;margin-bottom:10px" hidden></div>
         <form id="apexLoginOtpForm">
           <label class="apex-login-field">
-            <span>รหัส OTP 6 หลัก *</span>
-            <input type="text" id="apexLoginOtpCode" maxlength="6" inputmode="numeric" required placeholder="กรอกรหัส 6 หลัก" style="text-align:center;font-size:18px;letter-spacing:6px">
+            <span id="apex2faCodeLabel">รหัส 6 หลัก *</span>
+            <input type="text" id="apexLoginOtpCode" maxlength="6" inputmode="numeric" autocomplete="one-time-code" required placeholder="000000" style="text-align:center;font-size:20px;letter-spacing:6px">
           </label>
-          <button type="submit" class="apex-login-submit" id="btnVerifyLoginOtp">ยืนยันรหัส OTP →</button>
+          ${
+            tdEnabled
+              ? `<div style="background:#070d16;border:1px solid #1c2a3d;border-radius:10px;padding:10px 12px;margin:10px 0 14px;font-size:12px;color:#cbd5e1">
+                   <label style="display:flex;align-items:center;gap:8px;cursor:pointer">
+                     <input type="checkbox" id="apexOtpRememberDevice" style="width:16px;height:16px">
+                     <span>🛡️ จดจำอุปกรณ์นี้ไว้ (ไม่ต้องกรอก 2FA ซ้ำบนเครื่องนี้)</span>
+                   </label>
+                   <div id="apexOtpTrustDaysRow" style="margin-top:8px;display:none;align-items:center;gap:8px;color:#9fb1c6">
+                     <span>ระยะเวลาจดจำ:</span>
+                     <select id="apexOtpTrustDays" style="padding:4px 8px;border-radius:6px;border:1px solid #2b3b54;background:#0b111b;color:#f0f6fc">
+                       <option value="7" ${tdDefaultDays === 7 ? 'selected' : ''}>7 วัน</option>
+                       <option value="10" ${tdDefaultDays === 10 ? 'selected' : ''}>10 วัน</option>
+                       <option value="14" ${tdDefaultDays === 14 ? 'selected' : ''}>14 วัน</option>
+                     </select>
+                   </div>
+                 </div>`
+              : ''
+          }
+          <button type="submit" class="apex-login-submit" id="btnVerifyLoginOtp">ยืนยันรหัส 2FA →</button>
         </form>
         <button type="button" class="btn sm" id="btnResendLoginOtp" style="width:100%;margin-top:10px;justify-content:center;background:#162235;color:#cbd5e1;border:1px solid #2b3e57">
-          🔄 ขอรหัส OTP ใหม่
+          🔄 ขอรหัส Email OTP ใหม่
         </button>
       </div>
     `;
 
     document.body.appendChild(modal);
     const errBox = modal.querySelector('#apexLoginOtpError');
+    const noticeBox = modal.querySelector('#apexLoginOtpNotice');
+    const descEl = modal.querySelector('#apex2faMethodDesc');
+    const codeLabel = modal.querySelector('#apex2faCodeLabel');
     const codeInput = modal.querySelector('#apexLoginOtpCode');
     const verifyBtn = modal.querySelector('#btnVerifyLoginOtp');
+    const resendBtn = modal.querySelector('#btnResendLoginOtp');
+    const tabTotp = modal.querySelector('#btnTab2faTotp');
+    const tabEmail = modal.querySelector('#btnTab2faEmail');
+    const remChk = modal.querySelector('#apexOtpRememberDevice');
+    const daysRow = modal.querySelector('#apexOtpTrustDaysRow');
+    const daysSel = modal.querySelector('#apexOtpTrustDays');
 
-    modal.querySelector('#btnCancelLoginOtp')?.addEventListener('click', () => {
-      modal.remove();
-      renderLoginOverlay();
+    remChk?.addEventListener('change', () => {
+      if (daysRow) daysRow.style.display = remChk.checked ? 'flex' : 'none';
     });
 
-    modal.querySelector('#btnResendLoginOtp')?.addEventListener('click', async () => {
+    function syncMethodUi() {
+      if (tabTotp && tabEmail) {
+        tabTotp.style.background = activeMethod === 'totp' ? '#1f6feb' : '#162235';
+        tabTotp.style.color = '#ffffff';
+        tabTotp.style.border = activeMethod === 'totp' ? '1px solid #388bfd' : '1px solid #2b3e57';
+        tabEmail.style.background = activeMethod === 'email' ? '#1f6feb' : '#162235';
+        tabEmail.style.color = '#ffffff';
+        tabEmail.style.border = activeMethod === 'email' ? '1px solid #388bfd' : '1px solid #2b3e57';
+      }
+      if (activeMethod === 'totp') {
+        if (descEl) {
+          descEl.innerHTML = `กรอกรหัส 6 หลักจากแอป <strong>Google Authenticator / Microsoft Authenticator</strong> สำหรับบัญชี <code>${esc(identifier)}</code> (ใช้ได้แม้ไม่มีสัญญาณ/อีเมล)`;
+        }
+        if (codeLabel) codeLabel.textContent = 'รหัส Authenticator (TOTP 6 หลัก) *';
+        if (resendBtn) resendBtn.hidden = true;
+      } else {
+        if (descEl) {
+          descEl.innerHTML = `ระบบส่งรหัส OTP 6 หลักสำหรับบัญชี <code>${esc(identifier)}</code> ไปยัง ${maskedEmail ? `<code>${esc(maskedEmail)}</code> และ ` : ''}Telegram แล้ว (มีอายุ 5 นาที)`;
+        }
+        if (codeLabel) codeLabel.textContent = 'รหัส Email / Telegram OTP 6 หลัก *';
+        if (resendBtn) resendBtn.hidden = false;
+      }
+    }
+
+    async function requestEmailOtp() {
       errBox.hidden = true;
+      noticeBox.hidden = true;
       try {
         const res = await fetch('/api/auth/otp/request', {
           method: 'POST',
@@ -898,18 +999,50 @@
         if (!res.ok) {
           errBox.textContent = out.message || 'ไม่สามารถขอรหัส OTP ใหม่ได้';
           errBox.hidden = false;
+        } else {
+          emailSentThisChallenge = true;
+          noticeBox.textContent = out.message || 'ส่งรหัส OTP 6 หลักไปยังอีเมลแล้ว';
+          noticeBox.hidden = false;
         }
       } catch (_) {
         errBox.textContent = 'เกิดข้อผิดพลาดในการเชื่อมต่อเซิร์ฟเวอร์';
         errBox.hidden = false;
       }
+    }
+
+    tabTotp?.addEventListener('click', () => {
+      activeMethod = 'totp';
+      errBox.hidden = true;
+      noticeBox.hidden = true;
+      syncMethodUi();
+      codeInput?.focus();
     });
+
+    tabEmail?.addEventListener('click', async () => {
+      activeMethod = 'email';
+      errBox.hidden = true;
+      syncMethodUi();
+      if (!emailSentThisChallenge) {
+        await requestEmailOtp();
+      }
+      codeInput?.focus();
+    });
+
+    syncMethodUi();
+
+    modal.querySelector('#btnCancelLoginOtp')?.addEventListener('click', () => {
+      modal.remove();
+      renderLoginOverlay();
+    });
+
+    resendBtn?.addEventListener('click', requestEmailOtp);
 
     modal.querySelector('#apexLoginOtpForm')?.addEventListener('submit', async e => {
       e.preventDefault();
       errBox.hidden = true;
+      noticeBox.hidden = true;
       verifyBtn.disabled = true;
-      verifyBtn.textContent = 'กำลังตรวจสอบรหัส OTP...';
+      verifyBtn.textContent = 'กำลังตรวจสอบรหัส...';
 
       try {
         const res = await fetch('/api/auth/otp/verify', {
@@ -918,15 +1051,18 @@
           body: JSON.stringify({
             identifier,
             otp_code: codeInput.value.trim(),
-            pre_auth_token: preAuthToken
+            method: activeMethod,
+            pre_auth_token: preAuthToken,
+            remember_device: Boolean(remChk?.checked),
+            trust_days: daysSel ? Number(daysSel.value) : tdDefaultDays
           })
         });
         const out = await res.json();
         if (!res.ok) {
-          errBox.textContent = out.message || 'รหัส OTP ไม่ถูกต้อง';
+          errBox.textContent = out.message || 'รหัส 2FA ไม่ถูกต้อง';
           errBox.hidden = false;
           verifyBtn.disabled = false;
-          verifyBtn.textContent = 'ยืนยันรหัส OTP →';
+          verifyBtn.textContent = 'ยืนยันรหัส 2FA →';
           return;
         }
         modal.remove();
@@ -939,9 +1075,215 @@
         errBox.textContent = 'เกิดข้อผิดพลาดในการเชื่อมต่อเซิร์ฟเวอร์';
         errBox.hidden = false;
         verifyBtn.disabled = false;
-        verifyBtn.textContent = 'ยืนยันรหัส OTP →';
+        verifyBtn.textContent = 'ยืนยันรหัส 2FA →';
       }
     });
+  }
+
+  async function renderUserSecurityModal() {
+    let modal = document.getElementById('apex-user-2fa-modal');
+    if (modal) modal.remove();
+
+    modal = document.createElement('div');
+    modal.id = 'apex-user-2fa-modal';
+    modal.className = 'apex-pwd-modal-overlay noprint';
+    modal.innerHTML = `
+      <div class="apex-pwd-modal-card" style="max-width:520px;max-height:92vh;overflow-y:auto">
+        <div class="apex-modal-head" style="margin-bottom:8px">
+          <div style="display:flex;align-items:center;gap:8px">
+            <span style="font-size:22px">🛡️</span>
+            <h2 style="font-size:16px;font-weight:700;margin:0;color:#f0f6fc">ตั้งค่า 2FA (Authenticator &amp; Email) และอุปกรณ์ที่เชื่อถือได้</h2>
+          </div>
+          <button type="button" class="apex-modal-close" id="btnClose2faModal">✕ ปิด</button>
+        </div>
+        <div id="apex2faModalBody" style="font-size:13px;color:#cbd5e1">กำลังโหลดข้อมูลความปลอดภัย...</div>
+      </div>
+    `;
+    document.body.appendChild(modal);
+    modal.querySelector('#btnClose2faModal')?.addEventListener('click', () => modal.remove());
+    const bodyEl = modal.querySelector('#apex2faModalBody');
+
+    async function refresh() {
+      const res = await fetch('/api/auth/2fa/status');
+      if (!res.ok) {
+        bodyEl.innerHTML = '<div class="apex-login-error">ไม่สามารถโหลดข้อมูล 2FA ได้</div>';
+        return;
+      }
+      const st = await res.json();
+      const devices = Array.isArray(st.trusted_devices) ? st.trusted_devices : [];
+
+      bodyEl.innerHTML = `
+        <div id="apex2faStatusMsg" style="background:rgba(63,185,80,0.12);border:1px solid rgba(63,185,80,0.45);color:#7ee787;padding:8px 10px;border-radius:8px;font-size:12px;margin-bottom:10px" hidden></div>
+        <div id="apex2faStatusErr" class="apex-login-error" hidden></div>
+
+        ${
+          st.account_expires_at
+            ? `<div class="apex-breakglass-banner" style="margin-bottom:12px">
+                 ⏳ <strong>วันหมดอายุบัญชี:</strong> ${new Date(st.account_expires_at).toLocaleString('th-TH')}
+               </div>`
+            : ''
+        }
+
+        <div style="background:#070d16;border:1px solid #1c2a3d;border-radius:10px;padding:12px;margin-bottom:12px">
+          <div style="font-weight:600;color:#f0f6fc;margin-bottom:6px">1. เลือกช่องทาง 2FA หลัก (เวลาเข้าสู่ระบบ)</div>
+          <div style="display:flex;gap:8px;flex-wrap:wrap;align-items:center">
+            <select id="selPref2fa" style="flex:1;padding:8px 10px;border-radius:8px;border:1px solid #2b3b54;background:#0b111b;color:#f0f6fc">
+              <option value="email" ${st.preferred_2fa_method === 'email' ? 'selected' : ''}>✉️ Email OTP (ส่งรหัสทางอีเมล / Telegram)</option>
+              <option value="totp" ${st.preferred_2fa_method === 'totp' ? 'selected' : ''} ${st.totp_enabled ? '' : 'disabled'}>📱 Authenticator App (TOTP — Google / Microsoft Auth)${st.totp_enabled ? '' : ' [ยังไม่ผูก]'}</option>
+            </select>
+            <button type="button" class="btn sm primary" id="btnSavePref2fa">บันทึกช่องทาง</button>
+          </div>
+          <div style="font-size:11.5px;color:#8b9bb0;margin-top:6px">
+            * เมื่อผูก Authenticator App แล้ว คุณสามารถสลับเลือกใช้ได้ทั้ง <strong>Authenticator</strong> และ <strong>Email OTP</strong> ในหน้ากรอกรหัส 2FA
+          </div>
+        </div>
+
+        <div style="background:#070d16;border:1px solid #1c2a3d;border-radius:10px;padding:12px;margin-bottom:12px">
+          <div style="display:flex;justify-content:space-between;align-items:center;gap:8px;flex-wrap:wrap;margin-bottom:8px">
+            <div style="font-weight:600;color:#f0f6fc">2. แอป Authenticator (Google / Microsoft Authenticator)</div>
+            <span class="pill ${st.totp_enabled ? 'good' : 'warn'}">${st.totp_enabled ? '✅ ผูกสำเร็จแล้ว' : 'ยังไม่ผูก'}</span>
+          </div>
+          ${
+            st.totp_enabled
+              ? `<p style="font-size:12px;color:#8b9bb0;margin:0 0 8px">เปิดใช้งานเมื่อ: ${st.totp_enrolled_at ? new Date(st.totp_enrolled_at).toLocaleString('th-TH') : '–'}</p>
+                 <div style="display:flex;gap:8px;flex-wrap:wrap;align-items:center">
+                   <input type="password" id="inpDisableTotpPwd" placeholder="กรอกรหัสผ่านปัจจุบันเพื่อยกเลิก Authenticator" style="flex:1;padding:7px 10px;border-radius:8px;border:1px solid #2b3b54;background:#0b111b;color:#f0f6fc">
+                   <button type="button" class="btn sm danger" id="btnDisableTotp">ยกเลิก Authenticator</button>
+                 </div>`
+              : `<button type="button" class="btn sm primary" id="btnStartTotpSetup">📷 สร้าง QR Code เพื่อผูกแอป Authenticator</button>
+                 <div id="totpSetupBox" style="margin-top:10px" hidden></div>`
+          }
+        </div>
+
+        <div style="background:#070d16;border:1px solid #1c2a3d;border-radius:10px;padding:12px">
+          <div style="display:flex;justify-content:space-between;align-items:center;gap:8px;flex-wrap:wrap;margin-bottom:8px">
+            <div style="font-weight:600;color:#f0f6fc">3. อุปกรณ์ที่จดจำไว้ (Trusted Devices · 7–14 วัน)</div>
+            ${devices.length ? '<button type="button" class="btn sm danger" id="btnRevokeAllTd">ล้างอุปกรณ์ทั้งหมด</button>' : ''}
+          </div>
+          ${
+            devices.length
+              ? devices
+                  .map(
+                    d => `<div style="display:flex;justify-content:space-between;align-items:center;gap:8px;padding:8px 0;border-top:1px solid #162235;font-size:12px">
+                      <div>
+                        <div><strong>${esc(d.device_label)}</strong> ${d.is_current ? '<span class="pill good">อุปกรณ์นี้</span>' : ''}</div>
+                        <div style="color:#8b9bb0">IP: <code>${esc(d.ip_address)}</code> · หมดอายุ: ${new Date(d.expires_at).toLocaleString('th-TH')} (${d.trust_days} วัน)</div>
+                      </div>
+                      <button type="button" class="btn sm" data-revoke-td="${esc(d.device_id)}">ยกเลิก</button>
+                    </div>`
+                  )
+                  .join('')
+              : '<div style="font-size:12px;color:#8b9bb0">ยังไม่มีอุปกรณ์ที่จดจำไว้ (สามารถติ๊ก "จดจำอุปกรณ์นี้ไว้" ได้ในหน้ากรอกรหัส 2FA)</div>'
+          }
+        </div>
+      `;
+
+      const msgEl = bodyEl.querySelector('#apex2faStatusMsg');
+      const errEl = bodyEl.querySelector('#apex2faStatusErr');
+      const showOk = m => {
+        errEl.hidden = true;
+        msgEl.textContent = m;
+        msgEl.hidden = false;
+      };
+      const showErr = m => {
+        msgEl.hidden = true;
+        errEl.textContent = m;
+        errEl.hidden = false;
+      };
+
+      bodyEl.querySelector('#btnSavePref2fa')?.addEventListener('click', async () => {
+        const method = bodyEl.querySelector('#selPref2fa')?.value || 'email';
+        const r = await fetch('/api/auth/2fa/preference', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ method })
+        });
+        const out = await r.json();
+        if (!r.ok) return showErr(out.message || 'บันทึกไม่สำเร็จ');
+        await fetchSessionInfo();
+        await refresh();
+        showOk(out.message);
+      });
+
+      bodyEl.querySelector('#btnStartTotpSetup')?.addEventListener('click', async () => {
+        const r = await fetch('/api/auth/totp/setup', { method: 'POST' });
+        const out = await r.json();
+        if (!r.ok) return showErr(out.message || 'สร้าง QR ไม่สำเร็จ');
+        const box = bodyEl.querySelector('#totpSetupBox');
+        box.hidden = false;
+        box.innerHTML = `
+          <div style="display:flex;flex-direction:column;align-items:center;gap:8px;background:#ffffff;color:#0f172a;padding:12px;border-radius:10px">
+            ${out.qr_svg}
+            <div style="font-size:11.5px;text-align:center">สแกนด้วย Google Authenticator หรือ Microsoft Authenticator</div>
+          </div>
+          <div style="margin-top:8px;font-size:12px">
+            <div style="color:#8b9bb0;margin-bottom:4px">หรือกรอก Secret Key ด้วยตนเอง:</div>
+            <div style="display:flex;gap:6px">
+              <input type="text" readonly value="${esc(out.manual_secret)}" style="flex:1;padding:6px 8px;border-radius:6px;border:1px solid #2b3b54;background:#0b111b;color:#f0f6fc;font-family:monospace">
+              <button type="button" class="btn sm" id="btnCopyTotpKey">📋 คัดลอก</button>
+            </div>
+          </div>
+          <div style="display:flex;gap:8px;margin-top:10px">
+            <input type="text" id="inpConfirmTotpCode" maxlength="6" inputmode="numeric" placeholder="กรอกรหัส 6 หลักเพื่อยืนยัน" style="flex:1;padding:8px 10px;border-radius:8px;border:1px solid #2b3b54;background:#0b111b;color:#f0f6fc;text-align:center;letter-spacing:4px">
+            <button type="button" class="btn sm primary" id="btnConfirmTotpSetup">ยืนยันผูก TOTP</button>
+          </div>
+        `;
+        box.querySelector('#btnCopyTotpKey')?.addEventListener('click', async () => {
+          try {
+            await navigator.clipboard.writeText(out.manual_secret.replace(/\s+/g, ''));
+            showOk('คัดลอก Secret Key แล้ว');
+          } catch (_) {}
+        });
+        box.querySelector('#btnConfirmTotpSetup')?.addEventListener('click', async () => {
+          const code = box.querySelector('#inpConfirmTotpCode')?.value?.trim() || '';
+          const vr = await fetch('/api/auth/totp/verify-setup', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ totp_code: code })
+          });
+          const vout = await vr.json();
+          if (!vr.ok) return showErr(vout.message || 'ยืนยัน TOTP ไม่สำเร็จ');
+          await fetchSessionInfo();
+          await refresh();
+          showOk(vout.message);
+        });
+      });
+
+      bodyEl.querySelector('#btnDisableTotp')?.addEventListener('click', async () => {
+        const pwd = bodyEl.querySelector('#inpDisableTotpPwd')?.value || '';
+        const r = await fetch('/api/auth/totp/disable', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ password: pwd })
+        });
+        const out = await r.json();
+        if (!r.ok) return showErr(out.message || 'ไม่สามารถยกเลิก Authenticator ได้');
+        await fetchSessionInfo();
+        await refresh();
+        showOk(out.message);
+      });
+
+      bodyEl.querySelector('#btnRevokeAllTd')?.addEventListener('click', async () => {
+        const r = await fetch('/api/auth/trusted-devices', { method: 'DELETE' });
+        const out = await r.json();
+        if (!r.ok) return showErr(out.message || 'ยกเลิกไม่สำเร็จ');
+        await refresh();
+        showOk(out.message);
+      });
+
+      bodyEl.querySelectorAll('[data-revoke-td]').forEach(btn => {
+        btn.addEventListener('click', async () => {
+          const did = btn.getAttribute('data-revoke-td');
+          const r = await fetch(`/api/auth/trusted-devices/${encodeURIComponent(did)}`, { method: 'DELETE' });
+          const out = await r.json();
+          if (!r.ok) return showErr(out.message || 'ยกเลิกไม่สำเร็จ');
+          await refresh();
+          showOk(out.message);
+        });
+      });
+    }
+
+    refresh();
   }
 
   function renderForcedPasswordChangeModal(user, daysLeft, onDone, options = {}) {
@@ -1164,15 +1506,21 @@
         ${u.username ? `<span class="sub mono">@${esc(u.username)}</span>` : ''}
         <span class="pill">${esc(ROLE_TH[u.role] || u.role)}</span>
         <span class="pill">${isLocalAuth ? '🔑 Local' : '🔐 AD SSO'}</span>
+        ${u.account_expires_at ? `<span class="pill warn" style="font-size:11.5px">⏳ หมดอายุ ${new Date(u.account_expires_at).toLocaleDateString('th-TH')}</span>` : ''}
         ${u.email ? `<span class="sub mono">${esc(u.email)}</span>` : ''}
         <span class="pill good" style="font-size:11.5px">🗄️ ${dbMode}</span>
       </div>
       <div class="apex-topbar-right">
+        ${isLocalAuth ? '<button type="button" class="btn sm" id="btnTopSecurity2fa">🛡️ 2FA &amp; อุปกรณ์</button>' : ''}
         ${isLocalAuth ? '<button type="button" class="btn sm" id="btnTopChangePassword">🔑 เปลี่ยนรหัสผ่าน</button>' : ''}
         <button type="button" class="btn sm primary" id="btnTopOpenSettings">⚙️ ตั้งค่าระบบ & SSO</button>
         <button type="button" class="btn sm" id="btnTopLogout">🚪 ออกจากระบบ (Logout)</button>
       </div>
     `;
+
+    topbar.querySelector('#btnTopSecurity2fa')?.addEventListener('click', () => {
+      renderUserSecurityModal();
+    });
 
     topbar.querySelector('#btnTopChangePassword')?.addEventListener('click', () => {
       renderForcedPasswordChangeModal(
@@ -1442,7 +1790,14 @@
               </label>
               <label class="row" style="gap:8px;grid-column:1/-1">
                 <input type="checkbox" name="login_otp_external" ${s.login_otp_external ? 'checked' : ''} style="width:18px;height:18px">
-                <strong>บังคับตรวจ 2FA OTP ทาง Email/Telegram ทุกครั้งเมื่อผู้รับเหมา/ลูกค้า (External) เข้าสู่ระบบ</strong>
+                <strong>บังคับตรวจ 2FA (TOTP Authenticator / Email OTP) เมื่อผู้รับเหมา/ลูกค้า (External) เข้าสู่ระบบ</strong>
+              </label>
+              <label class="row" style="gap:8px">
+                <input type="checkbox" name="trusted_device_enabled" ${s.trusted_device_enabled === true ? 'checked' : ''} style="width:18px;height:18px">
+                <strong>อนุญาตให้จดจำอุปกรณ์ที่เชื่อถือได้ (Trusted Device) หลังผ่าน 2FA</strong>
+              </label>
+              <label>จำนวนวันจดจำอุปกรณ์เริ่มต้น (7–14 วัน)
+                <input type="number" name="trusted_device_days" min="7" max="14" value="${Math.min(14, Math.max(7, Number(s.trusted_device_days || 14)))}">
               </label>
             </div>
           </div>
@@ -1516,7 +1871,8 @@
         'telegram_notify_user_provision',
         'telegram_notify_security_alert',
         'email_enabled',
-        'login_otp_external'
+        'login_otp_external',
+        'trusted_device_enabled'
       ].forEach(k => {
         body[k] = Boolean(form.querySelector(`[name=${k}]`)?.checked);
       });

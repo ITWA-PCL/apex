@@ -122,7 +122,9 @@ const DEFAULT_SYSTEM_SETTINGS = {
   smtp_password: '',
   smtp_from: 'APEX Security <noreply@windowasia.com>',
   email_webhook_url: '',
-  login_otp_external: 'false'
+  login_otp_external: 'false',
+  trusted_device_enabled: 'false',
+  trusted_device_days: '14'
 };
 
 function buildPrimaryAdminRecord(existing = null) {
@@ -137,6 +139,10 @@ function buildPrimaryAdminRecord(existing = null) {
           ...(existing.phone ? { phone: existing.phone } : {}),
           ...(existing.telegram_chat_id ? { telegram_chat_id: existing.telegram_chat_id } : {}),
           ...(existing.otp_enabled !== undefined ? { otp_enabled: Boolean(existing.otp_enabled) } : {}),
+          ...(existing.totp_enabled !== undefined ? { totp_enabled: Boolean(existing.totp_enabled) } : {}),
+          ...(existing.totp_secret_enc ? { totp_secret_enc: existing.totp_secret_enc } : {}),
+          ...(existing.totp_enrolled_at ? { totp_enrolled_at: existing.totp_enrolled_at } : {}),
+          ...(existing.preferred_2fa_method ? { preferred_2fa_method: existing.preferred_2fa_method } : {}),
           ...(existing.createdAt ? { createdAt: existing.createdAt } : {}),
           ...(existing.lastSeen ? { lastSeen: existing.lastSeen } : {}),
           ...(existing.last_login_at ? { last_login_at: existing.last_login_at } : {})
@@ -193,7 +199,8 @@ let memoryStore = {
   collections: {},
   system_settings: { ...DEFAULT_SYSTEM_SETTINGS },
   transaction_logs: [],
-  active_sessions: {}
+  active_sessions: {},
+  trusted_devices: {}
 };
 
 function loadFallbackStore() {
@@ -204,6 +211,7 @@ function loadFallbackStore() {
       memoryStore.system_settings = { ...DEFAULT_SYSTEM_SETTINGS, ...(raw.system_settings || {}) };
       memoryStore.transaction_logs = raw.transaction_logs || [];
       memoryStore.active_sessions = raw.active_sessions || {};
+      memoryStore.trusted_devices = raw.trusted_devices || {};
     }
     const reconciled = reconcileAdminPasswordSettings(memoryStore.system_settings);
     memoryStore.system_settings.admin_password_hash = reconciled.admin_password_hash;
@@ -284,6 +292,23 @@ async function initDatabase() {
           );
           ALTER TABLE active_sessions ADD COLUMN IF NOT EXISTS last_activity_at TIMESTAMPTZ NOT NULL DEFAULT NOW();
           CREATE INDEX IF NOT EXISTS idx_active_sessions_user_id ON active_sessions(user_id);
+
+          CREATE TABLE IF NOT EXISTS trusted_devices (
+            device_id VARCHAR(64) PRIMARY KEY,
+            user_id VARCHAR(128) NOT NULL,
+            uid VARCHAR(128),
+            username VARCHAR(128),
+            email VARCHAR(255),
+            token_hash VARCHAR(128) NOT NULL,
+            device_label VARCHAR(160) NOT NULL DEFAULT 'Unknown Device',
+            user_agent TEXT NOT NULL DEFAULT '',
+            ip_address VARCHAR(64) NOT NULL DEFAULT '127.0.0.1',
+            trust_days INTEGER NOT NULL DEFAULT 14,
+            created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+            last_used_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+            expires_at TIMESTAMPTZ NOT NULL
+          );
+          CREATE INDEX IF NOT EXISTS idx_trusted_devices_user_id ON trusted_devices(user_id);
         `);
 
         for (const [k, v] of Object.entries(DEFAULT_SYSTEM_SETTINGS)) {
@@ -781,6 +806,278 @@ async function deleteUserSessions(identifiers = []) {
   return removed;
 }
 
+// --- Trusted Devices (7-14 Days Remember Device after 2FA) ---
+
+async function saveTrustedDevice({
+  deviceId,
+  userId,
+  uid = '',
+  username = '',
+  email = '',
+  tokenHash,
+  deviceLabel = 'Unknown Device',
+  userAgent = '',
+  ipAddress = '127.0.0.1',
+  trustDays = 14,
+  expiresAt
+} = {}) {
+  if (!deviceId || !userId || !tokenHash) return null;
+  const clampedDays = Math.min(14, Math.max(7, Number(trustDays) || 14));
+  const expiresAtMs = Number(expiresAt) || (Date.now() + clampedDays * 86400 * 1000);
+  const nowIso = new Date().toISOString();
+  const expiresIso = new Date(expiresAtMs).toISOString();
+  const normalized = {
+    deviceId: String(deviceId),
+    userId: String(userId),
+    uid: String(uid || userId),
+    username: String(username || uid || userId),
+    email: String(email || ''),
+    tokenHash: String(tokenHash),
+    deviceLabel: String(deviceLabel || 'Unknown Device').slice(0, 160),
+    userAgent: String(userAgent || '').slice(0, 500),
+    ipAddress: String(ipAddress || '127.0.0.1').slice(0, 64),
+    trustDays: clampedDays,
+    createdAt: nowIso,
+    lastUsedAt: nowIso,
+    expiresAt: expiresAtMs
+  };
+
+  if (usePostgres) {
+    await pool.query(
+      `INSERT INTO trusted_devices
+       (device_id, user_id, uid, username, email, token_hash, device_label, user_agent, ip_address, trust_days, created_at, last_used_at, expires_at)
+       VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11::timestamptz, $11::timestamptz, $12::timestamptz)
+       ON CONFLICT (device_id) DO UPDATE SET
+         token_hash = EXCLUDED.token_hash,
+         device_label = EXCLUDED.device_label,
+         user_agent = EXCLUDED.user_agent,
+         ip_address = EXCLUDED.ip_address,
+         trust_days = EXCLUDED.trust_days,
+         last_used_at = EXCLUDED.last_used_at,
+         expires_at = EXCLUDED.expires_at`,
+      [
+        normalized.deviceId,
+        normalized.userId,
+        normalized.uid,
+        normalized.username,
+        normalized.email,
+        normalized.tokenHash,
+        normalized.deviceLabel,
+        normalized.userAgent,
+        normalized.ipAddress,
+        normalized.trustDays,
+        nowIso,
+        expiresIso
+      ]
+    );
+  } else {
+    if (!memoryStore.trusted_devices) memoryStore.trusted_devices = {};
+    memoryStore.trusted_devices[normalized.deviceId] = normalized;
+    saveFallbackStore();
+  }
+  return normalized;
+}
+
+async function getTrustedDevice(deviceId) {
+  if (!deviceId) return null;
+  if (usePostgres) {
+    const res = await pool.query(
+      `SELECT device_id, user_id, uid, username, email, token_hash, device_label, user_agent, ip_address, trust_days, created_at, last_used_at, expires_at
+       FROM trusted_devices
+       WHERE device_id = $1`,
+      [String(deviceId)]
+    );
+    if (!res.rows.length) return null;
+    const r = res.rows[0];
+    const expMs = new Date(r.expires_at).getTime();
+    if (!Number.isFinite(expMs) || Date.now() > expMs) {
+      await deleteTrustedDevice(deviceId);
+      return null;
+    }
+    return {
+      deviceId: r.device_id,
+      userId: r.user_id,
+      uid: r.uid || r.user_id,
+      username: r.username || r.uid || r.user_id,
+      email: r.email || '',
+      tokenHash: r.token_hash,
+      deviceLabel: r.device_label || 'Unknown Device',
+      userAgent: r.user_agent || '',
+      ipAddress: r.ip_address || '',
+      trustDays: Number(r.trust_days) || 14,
+      createdAt: new Date(r.created_at).toISOString(),
+      lastUsedAt: new Date(r.last_used_at).toISOString(),
+      expiresAt: expMs
+    };
+  }
+  const rec = memoryStore.trusted_devices?.[String(deviceId)];
+  if (!rec) return null;
+  if (!Number.isFinite(Number(rec.expiresAt)) || Date.now() > Number(rec.expiresAt)) {
+    delete memoryStore.trusted_devices[String(deviceId)];
+    saveFallbackStore();
+    return null;
+  }
+  return { ...rec };
+}
+
+function sanitizeTrustedDeviceRecord(rec) {
+  return {
+    device_id: rec.deviceId,
+    device_label: rec.deviceLabel || 'Unknown Device',
+    ip_address: rec.ipAddress || '',
+    trust_days: Number(rec.trustDays) || 14,
+    created_at: rec.createdAt,
+    last_used_at: rec.lastUsedAt,
+    expires_at: new Date(rec.expiresAt).toISOString()
+  };
+}
+
+async function listUserTrustedDevices(userOrId) {
+  const rawList =
+    userOrId && typeof userOrId === 'object'
+      ? [userOrId.id, userOrId.uid, userOrId.username, userOrId.email]
+      : [userOrId];
+  const keys = Array.from(
+    new Set(rawList.filter(Boolean).map(v => String(v).trim().toLowerCase()).filter(Boolean))
+  );
+  if (!keys.length) return [];
+
+  if (usePostgres) {
+    const res = await pool.query(
+      `SELECT device_id, user_id, uid, username, email, device_label, user_agent, ip_address, trust_days, created_at, last_used_at, expires_at
+       FROM trusted_devices
+       WHERE (LOWER(COALESCE(user_id, '')) = ANY($1)
+          OR LOWER(COALESCE(uid, '')) = ANY($1)
+          OR LOWER(COALESCE(username, '')) = ANY($1)
+          OR LOWER(COALESCE(email, '')) = ANY($1))
+         AND expires_at > NOW()
+       ORDER BY last_used_at DESC`,
+      [keys]
+    );
+    return res.rows.map(r => ({
+      device_id: r.device_id,
+      device_label: r.device_label || 'Unknown Device',
+      ip_address: r.ip_address || '',
+      trust_days: Number(r.trust_days) || 14,
+      created_at: new Date(r.created_at).toISOString(),
+      last_used_at: new Date(r.last_used_at).toISOString(),
+      expires_at: new Date(r.expires_at).toISOString()
+    }));
+  }
+
+  const keySet = new Set(keys);
+  const now = Date.now();
+  let expiredCleaned = false;
+  const out = [];
+  for (const [did, rec] of Object.entries(memoryStore.trusted_devices || {})) {
+    if (!Number.isFinite(Number(rec.expiresAt)) || now > Number(rec.expiresAt)) {
+      delete memoryStore.trusted_devices[did];
+      expiredCleaned = true;
+      continue;
+    }
+    const candidates = [rec.userId, rec.uid, rec.username, rec.email]
+      .filter(Boolean)
+      .map(v => String(v).trim().toLowerCase());
+    if (candidates.some(c => keySet.has(c))) {
+      out.push(sanitizeTrustedDeviceRecord(rec));
+    }
+  }
+  if (expiredCleaned) saveFallbackStore();
+  return out.sort((a, b) => new Date(b.last_used_at).getTime() - new Date(a.last_used_at).getTime());
+}
+
+async function touchTrustedDevice(deviceId, ipAddress = '') {
+  if (!deviceId) return false;
+  const nowIso = new Date().toISOString();
+  if (usePostgres) {
+    await pool.query(
+      `UPDATE trusted_devices
+       SET last_used_at = $2::timestamptz,
+           ip_address = CASE WHEN $3 <> '' THEN $3 ELSE ip_address END
+       WHERE device_id = $1`,
+      [String(deviceId), nowIso, String(ipAddress || '').slice(0, 64)]
+    );
+    return true;
+  }
+  const rec = memoryStore.trusted_devices?.[String(deviceId)];
+  if (!rec) return false;
+  rec.lastUsedAt = nowIso;
+  if (ipAddress) rec.ipAddress = String(ipAddress).slice(0, 64);
+  saveFallbackStore();
+  return true;
+}
+
+async function deleteTrustedDevice(deviceId, userId = null) {
+  if (!deviceId) return false;
+  const did = String(deviceId);
+  if (usePostgres) {
+    if (userId) {
+      const uidKey = String(userId).trim().toLowerCase();
+      const res = await pool.query(
+        `DELETE FROM trusted_devices
+         WHERE device_id = $1
+           AND (LOWER(COALESCE(user_id, '')) = $2 OR LOWER(COALESCE(uid, '')) = $2 OR LOWER(COALESCE(username, '')) = $2)`,
+        [did, uidKey]
+      );
+      return (res.rowCount || 0) > 0;
+    }
+    const res = await pool.query(`DELETE FROM trusted_devices WHERE device_id = $1`, [did]);
+    return (res.rowCount || 0) > 0;
+  }
+  const rec = memoryStore.trusted_devices?.[did];
+  if (!rec) return false;
+  if (userId) {
+    const uidKey = String(userId).trim().toLowerCase();
+    const matches = [rec.userId, rec.uid, rec.username]
+      .filter(Boolean)
+      .some(v => String(v).trim().toLowerCase() === uidKey);
+    if (!matches) return false;
+  }
+  delete memoryStore.trusted_devices[did];
+  saveFallbackStore();
+  return true;
+}
+
+async function deleteUserTrustedDevices(identifiers = []) {
+  const keys = Array.from(
+    new Set(
+      (Array.isArray(identifiers) ? identifiers : [identifiers])
+        .filter(Boolean)
+        .map(v => String(v).trim().toLowerCase())
+        .filter(Boolean)
+    )
+  );
+  if (!keys.length) return 0;
+
+  if (usePostgres) {
+    const res = await pool.query(
+      `DELETE FROM trusted_devices
+       WHERE LOWER(COALESCE(user_id, '')) = ANY($1)
+          OR LOWER(COALESCE(uid, '')) = ANY($1)
+          OR LOWER(COALESCE(username, '')) = ANY($1)
+          OR LOWER(COALESCE(email, '')) = ANY($1)`,
+      [keys]
+    );
+    return res.rowCount || 0;
+  }
+
+  let removed = 0;
+  if (memoryStore.trusted_devices) {
+    const keySet = new Set(keys);
+    for (const [did, rec] of Object.entries(memoryStore.trusted_devices)) {
+      const candidates = [rec.userId, rec.uid, rec.username, rec.email]
+        .filter(Boolean)
+        .map(v => String(v).trim().toLowerCase());
+      if (candidates.some(c => keySet.has(c))) {
+        delete memoryStore.trusted_devices[did];
+        removed++;
+      }
+    }
+    if (removed > 0) saveFallbackStore();
+  }
+  return removed;
+}
+
 module.exports = {
   VALID_COLLECTIONS,
   DEFAULT_SYSTEM_SETTINGS,
@@ -805,6 +1102,12 @@ module.exports = {
   touchSessionActivity,
   deleteSession,
   deleteUserSessions,
+  saveTrustedDevice,
+  getTrustedDevice,
+  listUserTrustedDevices,
+  touchTrustedDevice,
+  deleteTrustedDevice,
+  deleteUserTrustedDevices,
   buildPrimaryAdminRecord,
   migrateLegacyU01UserMap
 };
