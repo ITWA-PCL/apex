@@ -335,6 +335,10 @@
 ---
 
 ### 3. ข้อควรระวัง / สิ่งที่บล็อกอยู่ (Blockers & Warnings)
-- **สถานะ Draft PR (`feat/sec-account-expiry-2fa` -> `main`):** โค้ด `T2.12` (External TOTP/Email 2FA, Account Expiry & Trusted Device 7–14 วัน) แยกสร้างบนสาขาใหม่จาก `origin/main` (`b358950`) และเปิดเป็น **Draft PR** แทน PR #12 เพื่อรอผล GitHub Actions CI และทดสอบบน Staging (SSO, หน้า CFO, Account Expiry, Session Revocation) **ยังไม่ Merge หรือ Deploy**
+- **สถานะ Draft PR #14 (`feat/sec-account-expiry-2fa` -> `main`):** โค้ด `T2.12` (External TOTP/Email 2FA, Account Expiry & Trusted Device 7–14 วัน ปิดเป็นค่าเริ่มต้น) แยกสร้างบนสาขาใหม่จาก `origin/main` (`b358950`) และเปิดเป็น **Draft PR #14** (`https://github.com/ITWA-PCL/apex/pull/14`) — **เกณฑ์ก่อนถอด Draft (ยังไม่ Merge หรือ Deploy Production):**
+  1. ทดสอบบน **Staging (PostgreSQL แยกจาก Production)** ด้วยบัญชีทดสอบตามบทบาท: SSO เข้า–ออกได้, หน้า CFO เปิดและบันทึกงานตัวอย่างได้
+  2. ทดสอบ **2-Device Expiry + Renewal Non-Resurrection:** ล็อกอินค้างไว้ 2 เครื่อง → หมดอายุ (เครื่องที่ 2 ไม่ได้ใช้งานช่วงหมดอายุ) → ต่ออายุ → ยืนยันว่าทั้ง 2 เครื่องใช้ Session เดิมไม่ได้ทั้งคู่ และล็อกอินใหม่ได้เมื่อผ่าน MFA
+  3. ทดสอบปฏิเสธวันที่ไม่มีจริง (`2027-02-29`) ด้วย `400`, ทดสอบเพิกถอน Trusted Device แล้วถาม OTP ใหม่ (กรณีเปิดใช้ทดสอบ)
+  4. **ซ้อม Rollback Runbook บน Staging (ไม่ลบตาราง/ข้อมูลเดิม):** ย้อนด้วยอิมเมจ release ก่อนหน้า หรือ revert ทั้ง PR #14, ตรวจรายการแบบไม่เปลี่ยนข้อมูลก่อน, ปิดบัญชีและตัด `active_sessions` ด้วย **รายชื่อบัญชีชุดเดียวกัน (`EXPIRED_NOW` เท่านั้น — ไม่ตัดบัญชีที่ยังไม่หมดอายุ)**, และตรวจวิธีปิดบัญชีที่ทยอยหมดอายุระหว่างใช้โค้ดเก่า
 - **สถานะ Working Tree บนเครื่อง Local (`D:\Python\APEX`):**
   - มีไฟล์ **`Docs/TestQR-2026-10-29.xlsx`** ที่ยังเป็น Untracked File ใน Git (**ห้าม Stage หรือ Commit ไฟล์นี้**)

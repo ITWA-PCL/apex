@@ -28,7 +28,12 @@
 - **Mandatory Client IP in `transaction_logs`:** Always extract the first IP from `X-Forwarded-For` via `extractClientIp(req)`, or `'127.0.0.1 (SYSTEM)'` for background/cron tasks.
 - **Delivery Fee Tax Rule:** Construction delivery charges (`delivery` / `dlv`) are **always VAT 0% (exempt)**.
 - **Retention Release (`F-17`):** Must lock against `allAccDate(project, team)` — never issue before 100% of a team's openings are accepted.
-- **Non-Destructive Rollback Policy:** Roll back application code first while preserving `trusted_devices` and `system_settings`. Because older code versions do not enforce `account_expires_at`, apply the compensating SQL control (`active = false` + `DELETE FROM active_sessions`) for any expiry-dependent accounts while running previous code.
+- **Non-Destructive Rollback Runbook & Ongoing Expiry Control:**
+  1. **Roll back the entire PR #14** via the previous release image (`main` @ `b358950`) or full PR revert matching the actual merge strategy (`git revert -m 1 <merge_sha>` for merge commit, `git revert <squash_sha>` for squash, or reverting all commits of PR #14 in reverse order — **never** revert only a single follow-up commit such as `fa00fda`, which leaves earlier PR #14 changes active).
+  2. **Preserve schema and data:** Do **not** drop `trusted_devices` or delete `system_settings` keys as a normal rollback step.
+  3. **Read-Only Audit first (zero mutation):** Classify accounts having `account_expires_at` into `EXPIRED_NOW` (`<= NOW()`) vs `UPCOMING_EXPIRY` (`> NOW()`) and inspect their `active_sessions`.
+  4. **Exact Same Target Set (`WITH expired_targets`) in one atomic transaction:** Deactivate (`active = false`, `is_active = false`) and delete `active_sessions` **only for the exact same `EXPIRED_NOW` accounts** (`(data->>'account_expires_at')::timestamptz <= NOW()`), leaving accounts whose `account_expires_at > NOW()` untouched.
+  5. **Ongoing control while running old code:** Because older code does not enforce `account_expires_at`, run the same idempotent `expired_targets` sweep on a recurring schedule (e.g., hourly/daily cron or Admin check against `UPCOMING_EXPIRY`) until the fixed release is redeployed.
 
 ## 3. Pre-Commit & "No Doc, No Done" Checklist
 
