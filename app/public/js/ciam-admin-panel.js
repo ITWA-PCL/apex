@@ -251,9 +251,125 @@
       }
       .apex-settings-grid {
         display: grid;
-        grid-template-columns: repeat(auto-fit, minmax(320px, 1fr));
+        grid-template-columns: repeat(2, minmax(0, 1fr));
+        gap: 14px;
+        align-items: start;
+        margin-top: 12px;
+      }
+      @media (max-width: 960px) {
+        .apex-settings-grid {
+          grid-template-columns: 1fr;
+        }
+      }
+      #ciamConfigForm .apex-sgrid {
+        display: grid;
+        gap: 12px 16px;
+        align-items: end;
+        margin-top: 12px;
+      }
+      #ciamConfigForm .apex-sgrid-2 {
+        grid-template-columns: repeat(2, minmax(0, 1fr));
+      }
+      #ciamConfigForm .apex-sgrid-3 {
+        grid-template-columns: repeat(3, minmax(0, 1fr));
+      }
+      #ciamConfigForm .apex-span-full {
+        grid-column: 1 / -1;
+      }
+      #ciamConfigForm .apex-sstack {
+        display: flex;
+        flex-direction: column;
         gap: 14px;
         margin-top: 12px;
+      }
+      #ciamConfigForm .apex-sstack .apex-sgrid {
+        margin-top: 0;
+      }
+      #ciamConfigForm label:not(.apex-chk) {
+        display: flex;
+        flex-direction: column;
+        justify-content: flex-end;
+        gap: 6px;
+        min-width: 0;
+        margin: 0;
+        font-size: 12.5px;
+        color: var(--ink-2);
+        line-height: 1.35;
+      }
+      #ciamConfigForm label:not(.apex-chk) > span {
+        display: inline;
+      }
+      #ciamConfigForm input:not([type=checkbox]):not([type=radio]),
+      #ciamConfigForm select {
+        width: 100%;
+        height: 38px;
+        min-width: 0;
+        box-sizing: border-box;
+      }
+      #ciamConfigForm label.apex-chk {
+        display: inline-flex;
+        flex-direction: row;
+        align-items: center;
+        justify-content: flex-start;
+        gap: 8px;
+        cursor: pointer;
+        font-size: 13px;
+        color: var(--ink-2);
+        line-height: 1.4;
+        width: fit-content;
+        max-width: 100%;
+        margin: 0;
+        text-align: left;
+      }
+      #ciamConfigForm label.apex-chk input[type=checkbox] {
+        width: 16px;
+        height: 16px;
+        margin: 0;
+        flex: 0 0 auto;
+        accent-color: var(--accent);
+      }
+      #ciamConfigForm .apex-chk-group {
+        display: flex;
+        flex-direction: column;
+        gap: 8px;
+        align-items: flex-start;
+      }
+      #ciamConfigForm .apex-inline-between {
+        display: flex;
+        align-items: center;
+        justify-content: space-between;
+        flex-wrap: wrap;
+        gap: 10px;
+      }
+      #ciamConfigForm .apex-sdiv {
+        border: 0;
+        border-top: 1px solid var(--line);
+        margin: 4px 0;
+        width: 100%;
+      }
+      #ciamConfigForm .apex-td-row {
+        display: grid;
+        grid-template-columns: minmax(0, 1fr) minmax(210px, 260px);
+        gap: 12px 16px;
+        align-items: end;
+      }
+      #ciamConfigForm .apex-td-row label.apex-chk {
+        min-height: 38px;
+      }
+      @media (max-width: 960px) {
+        #ciamConfigForm .apex-sgrid-3 {
+          grid-template-columns: repeat(2, minmax(0, 1fr));
+        }
+      }
+      @media (max-width: 640px) {
+        #ciamConfigForm .apex-sgrid-2,
+        #ciamConfigForm .apex-sgrid-3,
+        #ciamConfigForm .apex-td-row {
+          grid-template-columns: 1fr;
+        }
+        #ciamConfigForm .apex-td-row label.apex-chk {
+          min-height: auto;
+        }
       }
       .apex-breakglass-banner {
         background: rgba(245, 158, 11, 0.14);
@@ -1635,7 +1751,7 @@
                 <span class="sub">OAuth2 / OIDC + PKCE (S256) · เก็บลงตาราง <code>system_settings</code> (Zero .env)</span>
               </div>
             </div>
-            <div class="form-grid" style="margin-top:10px">
+            <div class="apex-sgrid apex-sgrid-2">
               <label>CIAM Issuer URL
                 <input type="url" name="ciam_issuer_url" value="${s.ciam_issuer_url || 'https://ciam.windowasia.com'}" required>
               </label>
@@ -1660,7 +1776,7 @@
               <label>Allowed CIAM Push IPs (Whitelist)
                 <input type="text" name="ciam_allowed_ips" value="${s.ciam_allowed_ips || '157.173.219.153,127.0.0.1'}">
               </label>
-              <label style="grid-column:1/-1">Break-Glass Emergency Auth URL
+              <label class="apex-span-full">Break-Glass Emergency Auth URL
                 <input type="url" name="break_glass_url" value="${s.break_glass_url || 'http://172.18.0.1:3100'}">
               </label>
               <label>สิทธิ์เริ่มต้นเมื่อสร้างบัญชีอัตโนมัติ (JIT Provision Role)
@@ -1683,8 +1799,8 @@
               <label>แจ้งเตือนก่อนตัดเซสชัน (วินาที / Warning)
                 <input type="number" name="ciam_idle_warning_seconds" min="10" max="300" value="${Number(s.ciam_idle_warning_seconds || 60)}">
               </label>
-              <label class="row" style="gap:8px;grid-column:1/-1;margin-top:4px">
-                <input type="checkbox" name="ciam_enabled" ${s.ciam_enabled ? 'checked' : ''} style="width:18px;height:18px">
+              <label class="apex-chk apex-span-full" style="margin-top:4px">
+                <input type="checkbox" name="ciam_enabled" ${s.ciam_enabled ? 'checked' : ''}>
                 <strong>เปิดใช้งานการล็อกอินผ่าน Central IAM SSO เป็นหลัก (Redirect ไปยัง ciam.windowasia.com)</strong>
               </label>
             </div>
@@ -1698,18 +1814,18 @@
                 <span class="sub">กำหนดรหัสผ่านผู้ดูแลระบบ (Local / Break-Glass) และตั้งค่า AI วิเคราะห์โครงการแบบ Read-Only</span>
               </div>
             </div>
-            <div class="form-grid" style="margin-top:10px">
-              <label style="grid-column:1/-1">เปลี่ยนรหัสผ่านผู้ดูแลระบบหลัก (Primary Local Admin: <code>admin</code> — PBKDF2-SHA256)
+            <div class="apex-sgrid apex-sgrid-2">
+              <label class="apex-span-full"><span>เปลี่ยนรหัสผ่านผู้ดูแลระบบหลัก (Primary Local Admin: <code>admin</code> — PBKDF2-SHA256)</span>
                 <input type="password" name="admin_local_password" placeholder="เว้นว่างไว้หากไม่ต้องการเปลี่ยนรหัสผ่าน">
               </label>
-              <label class="row" style="gap:8px;grid-column:1/-1">
-                <input type="checkbox" name="require_login" ${s.require_login !== false ? 'checked' : ''} style="width:18px;height:18px">
+              <label class="apex-chk apex-span-full">
+                <input type="checkbox" name="require_login" ${s.require_login !== false ? 'checked' : ''}>
                 <strong>บังคับแสดงหน้าเข้าสู่ระบบ (Login Gate) ทุกครั้งก่อนเข้าใช้งาน</strong>
               </label>
 
-              <hr style="grid-column:1/-1;border:0;border-top:1px solid var(--line);margin:8px 0">
+              <hr class="apex-sdiv apex-span-full">
 
-              <label style="grid-column:1/-1">AI Copilot Provider Endpoint
+              <label class="apex-span-full">AI Copilot Provider Endpoint
                 <input type="url" name="ai_provider_url" value="${s.ai_provider_url || 'https://api.openai.com/v1/chat/completions'}">
               </label>
               <label>AI Model Name
@@ -1718,9 +1834,9 @@
               <label>AI API Key (Zero-Training)
                 <input type="password" name="ai_api_key" placeholder="${s.ai_api_key_masked || 'เว้นว่างเพื่อใช้โหมดวิเคราะห์อัตโนมัติในระบบ'}">
               </label>
-              <div style="grid-column:1/-1;display:flex;align-items:center;justify-content:space-between;flex-wrap:wrap;gap:8px">
-                <label class="row" style="gap:8px">
-                  <input type="checkbox" name="ai_copilot_enabled" ${s.ai_copilot_enabled ? 'checked' : ''} style="width:18px;height:18px">
+              <div class="apex-span-full apex-inline-between">
+                <label class="apex-chk">
+                  <input type="checkbox" name="ai_copilot_enabled" ${s.ai_copilot_enabled ? 'checked' : ''}>
                   <strong>เปิดใช้งานปุ่ม 🤖 AI วิเคราะห์โครงการ (Read-Only 100% · คัดกรอง PII อัตโนมัติ)</strong>
                 </label>
                 <button type="button" class="btn sm" id="btnTestAiKey">⚡ ทดสอบเชื่อมต่อ AI Key</button>
@@ -1740,65 +1856,73 @@
                 <button type="button" class="btn sm" id="btnTestEmail">✉️ ทดสอบ Email</button>
               </div>
             </div>
-            <div class="form-grid" style="margin-top:10px">
-              <label class="row" style="gap:8px;grid-column:1/-1">
-                <input type="checkbox" name="telegram_enabled" ${s.telegram_enabled ? 'checked' : ''} style="width:18px;height:18px">
+            <div class="apex-sstack">
+              <label class="apex-chk">
+                <input type="checkbox" name="telegram_enabled" ${s.telegram_enabled ? 'checked' : ''}>
                 <strong>เปิดใช้งานแจ้งเตือนผ่าน Telegram Bot (Audit Alerts, Login, User Invite/Register)</strong>
               </label>
-              <label>Telegram Bot Token
-                <input type="password" name="telegram_bot_token" placeholder="${esc(s.telegram_bot_token_masked || 'เช่น 123456:ABC-DEF... (เว้นว่างหากไม่เปลี่ยน)')}">
-              </label>
-              <label>Telegram Default Chat ID / Group ID
-                <input type="text" name="telegram_chat_id" value="${esc(s.telegram_chat_id || '')}" placeholder="เช่น -1001234567890 หรือ 123456789">
-              </label>
-              <label class="row" style="gap:8px">
-                <input type="checkbox" name="telegram_notify_login" ${s.telegram_notify_login !== false ? 'checked' : ''} style="width:18px;height:18px">
-                <span>แจ้งเตือนเมื่อมีการเข้าสู่ระบบ (Login)</span>
-              </label>
-              <label class="row" style="gap:8px">
-                <input type="checkbox" name="telegram_notify_user_provision" ${s.telegram_notify_user_provision !== false ? 'checked' : ''} style="width:18px;height:18px">
-                <span>แจ้งเตือนเมื่อเชิญ/ลงทะเบียนผู้ใช้ใหม่</span>
-              </label>
-              <label class="row" style="gap:8px;grid-column:1/-1">
-                <input type="checkbox" name="telegram_notify_security_alert" ${s.telegram_notify_security_alert !== false ? 'checked' : ''} style="width:18px;height:18px">
-                <span>แจ้งเตือน Security Alerts ทันที (AD Blocked, Account Locked, OTP Fail, Break-Glass)</span>
-              </label>
+              <div class="apex-sgrid apex-sgrid-2">
+                <label>Telegram Bot Token
+                  <input type="password" name="telegram_bot_token" placeholder="${esc(s.telegram_bot_token_masked || 'เช่น 123456:ABC-DEF... (เว้นว่างหากไม่เปลี่ยน)')}">
+                </label>
+                <label>Telegram Default Chat ID / Group ID
+                  <input type="text" name="telegram_chat_id" value="${esc(s.telegram_chat_id || '')}" placeholder="เช่น -1001234567890 หรือ 123456789">
+                </label>
+              </div>
+              <div class="apex-chk-group">
+                <label class="apex-chk">
+                  <input type="checkbox" name="telegram_notify_login" ${s.telegram_notify_login !== false ? 'checked' : ''}>
+                  <span>แจ้งเตือนเมื่อมีการเข้าสู่ระบบ (Login)</span>
+                </label>
+                <label class="apex-chk">
+                  <input type="checkbox" name="telegram_notify_user_provision" ${s.telegram_notify_user_provision !== false ? 'checked' : ''}>
+                  <span>แจ้งเตือนเมื่อเชิญ/ลงทะเบียนผู้ใช้ใหม่</span>
+                </label>
+                <label class="apex-chk">
+                  <input type="checkbox" name="telegram_notify_security_alert" ${s.telegram_notify_security_alert !== false ? 'checked' : ''}>
+                  <span>แจ้งเตือน Security Alerts ทันที (AD Blocked, Account Locked, OTP Fail, Break-Glass)</span>
+                </label>
+              </div>
 
-              <hr style="grid-column:1/-1;border:0;border-top:1px solid var(--line);margin:8px 0">
+              <hr class="apex-sdiv">
 
-              <label class="row" style="gap:8px;grid-column:1/-1">
-                <input type="checkbox" name="email_enabled" ${s.email_enabled ? 'checked' : ''} style="width:18px;height:18px">
+              <label class="apex-chk">
+                <input type="checkbox" name="email_enabled" ${s.email_enabled ? 'checked' : ''}>
                 <strong>เปิดใช้งานส่ง Email อัตโนมัติ (Invite / OTP / External Notification)</strong>
               </label>
-              <label>SMTP Host
-                <input type="text" name="smtp_host" value="${esc(s.smtp_host || '')}" placeholder="เช่น smtp.office365.com หรือ smtp.gmail.com">
-              </label>
-              <label>SMTP Port
-                <input type="number" name="smtp_port" min="1" max="65535" value="${Number(s.smtp_port || 587)}">
-              </label>
-              <label>SMTP Username
-                <input type="text" name="smtp_user" value="${esc(s.smtp_user || '')}" placeholder="noreply@windowasia.com">
-              </label>
-              <label>SMTP Password / App Password
-                <input type="password" name="smtp_password" placeholder="${esc(s.smtp_password_masked || 'เว้นว่างหากไม่ต้องการเปลี่ยนรหัส SMTP')}">
-              </label>
-              <label>ชื่อ/อีเมลผู้ส่ง (From Address)
-                <input type="text" name="smtp_from" value="${esc(s.smtp_from || 'APEX Security <noreply@windowasia.com>')}">
-              </label>
-              <label>Email Webhook URL (ทางเลือก — ส่งแทน/เสริม SMTP)
-                <input type="url" name="email_webhook_url" value="${esc(s.email_webhook_url || '')}" placeholder="https://relay.windowasia.com/hooks/email">
-              </label>
-              <label class="row" style="gap:8px;grid-column:1/-1">
-                <input type="checkbox" name="login_otp_external" ${s.login_otp_external ? 'checked' : ''} style="width:18px;height:18px">
+              <div class="apex-sgrid apex-sgrid-3">
+                <label>SMTP Host
+                  <input type="text" name="smtp_host" value="${esc(s.smtp_host || '')}" placeholder="เช่น smtp.office365.com หรือ smtp.gmail.com">
+                </label>
+                <label>SMTP Port
+                  <input type="number" name="smtp_port" min="1" max="65535" value="${Number(s.smtp_port || 587)}">
+                </label>
+                <label>SMTP Username
+                  <input type="text" name="smtp_user" value="${esc(s.smtp_user || '')}" placeholder="noreply@windowasia.com">
+                </label>
+                <label>SMTP Password / App Password
+                  <input type="password" name="smtp_password" placeholder="${esc(s.smtp_password_masked || 'เว้นว่างหากไม่ต้องการเปลี่ยนรหัส SMTP')}">
+                </label>
+                <label>ชื่อ/อีเมลผู้ส่ง (From Address)
+                  <input type="text" name="smtp_from" value="${esc(s.smtp_from || 'APEX Security <noreply@windowasia.com>')}">
+                </label>
+                <label>Email Webhook URL (ทางเลือก — ส่งแทน/เสริม SMTP)
+                  <input type="url" name="email_webhook_url" value="${esc(s.email_webhook_url || '')}" placeholder="https://relay.windowasia.com/hooks/email">
+                </label>
+              </div>
+              <label class="apex-chk">
+                <input type="checkbox" name="login_otp_external" ${s.login_otp_external ? 'checked' : ''}>
                 <strong>บังคับตรวจ 2FA (TOTP Authenticator / Email OTP) เมื่อผู้รับเหมา/ลูกค้า (External) เข้าสู่ระบบ</strong>
               </label>
-              <label class="row" style="gap:8px">
-                <input type="checkbox" name="trusted_device_enabled" ${s.trusted_device_enabled === true ? 'checked' : ''} style="width:18px;height:18px">
-                <strong>อนุญาตให้จดจำอุปกรณ์ที่เชื่อถือได้ (Trusted Device) หลังผ่าน 2FA</strong>
-              </label>
-              <label>จำนวนวันจดจำอุปกรณ์เริ่มต้น (7–14 วัน)
-                <input type="number" name="trusted_device_days" min="7" max="14" value="${Math.min(14, Math.max(7, Number(s.trusted_device_days || 14)))}">
-              </label>
+              <div class="apex-td-row">
+                <label class="apex-chk">
+                  <input type="checkbox" name="trusted_device_enabled" ${s.trusted_device_enabled === true ? 'checked' : ''}>
+                  <strong>อนุญาตให้จดจำอุปกรณ์ที่เชื่อถือได้ (Trusted Device) หลังผ่าน 2FA</strong>
+                </label>
+                <label>จำนวนวันจดจำอุปกรณ์เริ่มต้น (7–14 วัน)
+                  <input type="number" name="trusted_device_days" min="7" max="14" value="${Math.min(14, Math.max(7, Number(s.trusted_device_days || 14)))}">
+                </label>
+              </div>
             </div>
           </div>
         </div>
