@@ -15,6 +15,10 @@
    - Password verification issues a random 32-byte `pre_auth_token` bound to `otp_challenge_token_hash` + HttpOnly `apex_otp_challenge` cookie; SMTP requires TLS/STARTTLS; email webhooks require `https://` with `redirect: 'manual'` rejecting 3xx redirects.
 6. **ADR-06: Track A vs Track B Modular Isolation**
    - Security/IAM upgrades live in `app/src/security/`, `app/src/db/postgres.js`, and `app/public/js/ciam-admin-panel.js`, preserving CFO business workflows (`app/src/workflow/`) and `install-tracker_26.html` UI fidelity.
+7. **ADR-07: Dual-Channel 2FA (TOTP + Email OTP), Account Expiry & Trusted Device (7–14 Days)**
+   - External/Local users may enroll a zero-dependency RFC 6238 TOTP Authenticator (QR SVG generated locally, secret encrypted at rest with AES-256-GCM via `APP_MASTER_KEY`) and switch freely between `totp` and `email` during login 2FA without extra dependencies or SMS fees.
+   - Contractor/External accounts support `account_expires_at` enforced on login, OTP, registration, SSO callback, and active session middleware (`ACCOUNT-EXPIRED`), automatically evicting sessions and trusted devices upon expiry.
+   - Trusted Device cookies (`apex_trusted_device`, HttpOnly, SHA-256 hashed in `trusted_devices`, clamped 7–14 days) bypass only the 2FA challenge after valid password verification, while automatically revoking on password change, TOTP disable/reset, account expiry, or deactivation.
 
 ## 2. Critical Operational Gotchas
 

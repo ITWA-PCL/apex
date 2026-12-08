@@ -12,7 +12,8 @@ const {
   sanitizeDocForResponse,
   filterAndSanitizeCollectionForUser,
   revokeUserSessions,
-  isPrimaryAdminUser
+  isPrimaryAdminUser,
+  isAccountExpired
 } = require('../security/rbac');
 const { extractClientIp } = require('../security/headers');
 
@@ -30,9 +31,24 @@ function isStrictAdmin(user) {
 
 function sanitizeIncomingUserPayload(body = {}, existingDoc = null) {
   const payload = { ...body };
-  // Never allow client to inject raw password_hash directly
+  // Never allow client to inject raw password_hash or TOTP secrets directly
   delete payload.password_hash;
   delete payload.admin_password_hash;
+  delete payload.totp_secret_enc;
+  delete payload.totp_pending_secret_enc;
+  delete payload.totp_last_used_step;
+  delete payload.totp_enabled;
+  delete payload.totp_enrolled_at;
+
+  if (existingDoc) {
+    if (existingDoc.totp_secret_enc) payload.totp_secret_enc = existingDoc.totp_secret_enc;
+    if (existingDoc.totp_pending_secret_enc) payload.totp_pending_secret_enc = existingDoc.totp_pending_secret_enc;
+    if (existingDoc.totp_last_used_step !== undefined && existingDoc.totp_last_used_step !== null) {
+      payload.totp_last_used_step = existingDoc.totp_last_used_step;
+    }
+    if (existingDoc.totp_enabled !== undefined) payload.totp_enabled = Boolean(existingDoc.totp_enabled);
+    if (existingDoc.totp_enrolled_at) payload.totp_enrolled_at = existingDoc.totp_enrolled_at;
+  }
 
   // If a plain password is supplied by admin, hash it server-side
   if (typeof payload.password === 'string' && payload.password.trim() !== '') {
@@ -70,6 +86,36 @@ async function prepareUserMutation(req, res, targetId, existingDoc, rawBody = {}
       message: 'ไม่อนุญาตให้เปลี่ยน Username ของบัญชีผู้ดูแลระบบหลัก (ต้องเป็น admin)'
     });
     return null;
+  }
+
+  if (isPrimaryAdmin && rawBody.account_expires_at !== undefined && rawBody.account_expires_at !== null && String(rawBody.account_expires_at).trim() !== '') {
+    res.status(403).json({
+      error: 'forbidden',
+      message: 'ไม่อนุญาตให้กำหนดวันหมดอายุให้บัญชีผู้ดูแลระบบหลัก (admin)'
+    });
+    return null;
+  }
+
+  let parsedAccountExpiresAt;
+  if (rawBody.account_expires_at !== undefined) {
+    const rawExp = rawBody.account_expires_at === null ? '' : String(rawBody.account_expires_at).trim();
+    if (!rawExp) {
+      parsedAccountExpiresAt = null;
+    } else if (/^\d{4}-\d{2}-\d{2}$/.test(rawExp)) {
+      const expMs = Date.parse(`${rawExp}T23:59:59+07:00`);
+      if (!Number.isFinite(expMs)) {
+        res.status(400).json({ error: 'invalid_expiry_date', message: 'รูปแบบวันหมดอายุบัญชีไม่ถูกต้อง' });
+        return null;
+      }
+      parsedAccountExpiresAt = new Date(expMs).toISOString();
+    } else {
+      const expMs = Date.parse(rawExp);
+      if (!Number.isFinite(expMs)) {
+        res.status(400).json({ error: 'invalid_expiry_date', message: 'รูปแบบวันหมดอายุบัญชีไม่ถูกต้อง' });
+        return null;
+      }
+      parsedAccountExpiresAt = new Date(expMs).toISOString();
+    }
   }
 
   if (existingDoc && existingDoc.is_status_locked === true && rawBody.force_override !== true) {
@@ -198,6 +244,27 @@ async function prepareUserMutation(req, res, targetId, existingDoc, rawBody = {}
         ? Boolean(rawBody.otp_enabled)
         : Boolean(existingDoc?.otp_enabled);
   }
+  if (isPrimaryAdmin) {
+    payload.account_expires_at = null;
+  } else if (parsedAccountExpiresAt !== undefined) {
+    payload.account_expires_at = parsedAccountExpiresAt;
+  } else if (existingDoc?.account_expires_at) {
+    payload.account_expires_at = existingDoc.account_expires_at;
+  }
+  const hasEnrolledTotp = Boolean(payload.totp_enabled && payload.totp_secret_enc);
+  if (rawBody.preferred_2fa_method !== undefined) {
+    const pref = String(rawBody.preferred_2fa_method || '').trim().toLowerCase();
+    if (pref === 'totp' && hasEnrolledTotp) {
+      payload.preferred_2fa_method = 'totp';
+    } else {
+      payload.preferred_2fa_method = 'email';
+    }
+  } else if (existingDoc?.preferred_2fa_method) {
+    payload.preferred_2fa_method =
+      existingDoc.preferred_2fa_method === 'totp' && hasEnrolledTotp ? 'totp' : 'email';
+  } else {
+    payload.preferred_2fa_method = hasEnrolledTotp ? 'totp' : 'email';
+  }
 
   const nowIso = new Date().toISOString();
   if (!existingDoc) {
@@ -241,8 +308,10 @@ async function finalizeMutationSideEffects(
     const wasActive = prevDoc ? prevDoc.active !== false && prevDoc.is_active !== false : null;
     const isNowActive = saved.active !== false && saved.is_active !== false;
 
-    if (!isNowActive) {
-      await revokeUserSessions(saved);
+    if (!isNowActive || isAccountExpired(saved)) {
+      await revokeUserSessions(saved, { includeTrustedDevices: true });
+    } else if (passwordUpdated) {
+      await db.deleteUserTrustedDevices([saved.id, saved.uid, saved.username, saved.email]).catch(() => {});
     }
 
     let eventCode = 'USER-UPDATE';
@@ -271,6 +340,9 @@ async function finalizeMutationSideEffects(
         active: isNowActive,
         use_ad_auth: saved.use_ad_auth !== false,
         otp_enabled: Boolean(saved.otp_enabled),
+        totp_enabled: Boolean(saved.totp_enabled && saved.totp_secret_enc),
+        preferred_2fa_method: saved.preferred_2fa_method || 'email',
+        account_expires_at: saved.account_expires_at || null,
         must_change_password: Boolean(saved.must_change_password),
         method: req.method
       }

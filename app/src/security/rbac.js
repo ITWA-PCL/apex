@@ -16,6 +16,14 @@ function isPrimaryAdminUser(userOrId) {
   return idKey === 'admin' || uidKey === 'admin' || unameKey === 'admin';
 }
 
+function isAccountExpired(userRecord, nowMs = Date.now()) {
+  if (!userRecord || isPrimaryAdminUser(userRecord) || !userRecord.account_expires_at) {
+    return false;
+  }
+  const expMs = Date.parse(String(userRecord.account_expires_at));
+  return Number.isFinite(expMs) && nowMs >= expMs;
+}
+
 const PKEYS = [
   // Group 1: การขาย / เสนองาน
   'view.bid', 'bid.edit', 'bid.win',
@@ -107,7 +115,7 @@ function findMatchingUser(users = [], { userId, uid, username, email } = {}) {
   return null;
 }
 
-async function revokeUserSessions(userOrId) {
+async function revokeUserSessions(userOrId, { includeTrustedDevices = false } = {}) {
   const rawList =
     userOrId && typeof userOrId === 'object'
       ? [userOrId.id, userOrId.uid, userOrId.username, userOrId.external_id, userOrId.email]
@@ -125,7 +133,11 @@ async function revokeUserSessions(userOrId) {
       removed++;
     }
   }
-  const dbRemoved = await db.deleteUserSessions(Array.from(keys));
+  const keyArr = Array.from(keys);
+  const dbRemoved = await db.deleteUserSessions(keyArr);
+  if (includeTrustedDevices && typeof db.deleteUserTrustedDevices === 'function') {
+    await db.deleteUserTrustedDevices(keyArr).catch(() => {});
+  }
   return Math.max(removed, dbRemoved || 0);
 }
 
@@ -271,6 +283,42 @@ async function resolveRequestUser(req, res, next) {
       return next();
     }
 
+    // Account Expiry Guard: Evict session & trusted devices immediately once account_expires_at has passed
+    if (isAccountExpired(matchedUser)) {
+      if (sessionToken) {
+        ssoSessions.delete(sessionToken);
+        await db.deleteSession(sessionToken);
+      }
+      await db.deleteUserTrustedDevices([
+        matchedUser.id,
+        matchedUser.uid,
+        matchedUser.username,
+        matchedUser.email
+      ]).catch(() => {});
+      req.apexSessionExpiredReason = 'account_expired';
+      if (res && typeof res.setHeader === 'function') {
+        res.setHeader('X-Session-Expired', 'account_expired');
+      }
+      await db
+        .insertAuditLog({
+          eventCode: 'ACCOUNT-EXPIRED',
+          actorId: matchedUser.id,
+          actorEmail: matchedUser.email || '',
+          actorRole: matchedUser.role || '',
+          ipAddress: extractClientIp(req),
+          targetResource: req.originalUrl || req.path || '/',
+          details: {
+            action: 'session_evicted_account_expired',
+            expires_at: matchedUser.account_expires_at,
+            username: matchedUser.username || matchedUser.id
+          }
+        })
+        .catch(() => {});
+      req.apexAuthenticated = false;
+      req.apexUser = null;
+      return next();
+    }
+
     // Support "Act As" role testing header from frontend ONLY when real authenticated user is admin
     const actAsId = req.headers['x-act-as-user'] || '';
     let effectiveUser = matchedUser;
@@ -300,6 +348,12 @@ async function resolveRequestUser(req, res, next) {
       status_origin: effectiveUser.status_origin || 'LOCAL',
       is_status_locked: Boolean(effectiveUser.is_status_locked),
       must_change_password: Boolean(effectiveUser.must_change_password || sessionData?.mustChangePassword),
+      otp_enabled: Boolean(effectiveUser.otp_enabled),
+      totp_enabled: Boolean(effectiveUser.totp_enabled && effectiveUser.totp_secret_enc),
+      preferred_2fa_method:
+        effectiveUser.preferred_2fa_method ||
+        (effectiveUser.totp_enabled && effectiveUser.totp_secret_enc ? 'totp' : 'email'),
+      account_expires_at: effectiveUser.account_expires_at || null,
       last_login_at: effectiveUser.last_login_at || effectiveUser.lastSeen || null,
       projects: effectiveUser.projects || 'all',
       team: effectiveUser.team || '',
@@ -360,6 +414,17 @@ function enforceApiAuthentication(req, res, next) {
     return next();
   }
   if (!req.apexAuthenticated || !req.apexUser) {
+    if (req.apexSessionExpiredReason === 'account_expired') {
+      if (typeof res.setHeader === 'function') {
+        res.setHeader('X-Session-Expired', 'account_expired');
+      }
+      return res.status(401).json({
+        error: 'account_expired',
+        code: 'ACCOUNT-EXPIRED',
+        reason: 'account_expired',
+        message: 'บัญชีผู้ใช้งานของคุณหมดอายุการใช้งานแล้ว กรุณาติดต่อผู้ดูแลโครงการหรือผู้ดูแลระบบ'
+      });
+    }
     if (req.apexSessionExpiredReason === 'idle_timeout') {
       if (typeof res.setHeader === 'function') {
         res.setHeader('X-Session-Expired', 'idle_timeout');
@@ -554,6 +619,10 @@ function sanitizeDocForResponse(collection, doc, user) {
       doc.invite_token_hash &&
         (!doc.invite_expires_at || new Date(doc.invite_expires_at).getTime() > Date.now())
     );
+    clone.totp_enabled = Boolean(doc.totp_enabled && doc.totp_secret_enc);
+    clone.preferred_2fa_method =
+      doc.preferred_2fa_method || (clone.totp_enabled ? 'totp' : 'email');
+    clone.account_expired = isAccountExpired(doc);
   }
   delete clone.password;
   delete clone.password_hash;
@@ -565,6 +634,9 @@ function sanitizeDocForResponse(collection, doc, user) {
   delete clone.otp_password_verified_at;
   delete clone.otp_password_verified_until;
   delete clone.otp_challenge_token_hash;
+  delete clone.totp_secret_enc;
+  delete clone.totp_pending_secret_enc;
+  delete clone.totp_last_used_step;
 
   const canSeeFinance = Boolean(user?.permissions?.includes('fin'));
   if (!canSeeFinance && collection === 'projects') {
@@ -603,6 +675,7 @@ module.exports = {
   ssoSessions,
   parseCookies,
   isPrimaryAdminUser,
+  isAccountExpired,
   findMatchingUser,
   revokeUserSessions,
   computeEffectivePermissions,

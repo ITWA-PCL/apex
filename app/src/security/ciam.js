@@ -8,7 +8,15 @@ const express = require('express');
 const crypto = require('crypto');
 const db = require('../db/postgres');
 const notifier = require('./notifier');
-const { ssoSessions, parseCookies, revokeUserSessions, ROLE_DEF, isPrimaryAdminUser } = require('./rbac');
+const totp = require('./totp');
+const {
+  ssoSessions,
+  parseCookies,
+  revokeUserSessions,
+  ROLE_DEF,
+  isPrimaryAdminUser,
+  isAccountExpired
+} = require('./rbac');
 const { createAuthRateLimiter } = require('./headers');
 
 const router = express.Router();
@@ -241,6 +249,7 @@ function isAdManagedAccount(userRecord) {
 }
 
 function buildAuthUserProfile(userRecord, isAdUser) {
+  const hasTotp = Boolean(userRecord.totp_enabled && userRecord.totp_secret_enc);
   return {
     id: userRecord.id,
     uid: userRecord.uid || userRecord.id,
@@ -251,8 +260,157 @@ function buildAuthUserProfile(userRecord, isAdUser) {
     role: userRecord.role,
     kind: userRecord.kind || (isExternalAccount(userRecord) ? 'external' : 'internal'),
     use_ad_auth: Boolean(isAdUser),
-    otp_enabled: Boolean(userRecord.otp_enabled)
+    otp_enabled: Boolean(userRecord.otp_enabled),
+    totp_enabled: hasTotp,
+    preferred_2fa_method: userRecord.preferred_2fa_method || (hasTotp ? 'totp' : 'email'),
+    account_expires_at: userRecord.account_expires_at || null
   };
+}
+
+function clampTrustDays(val, fallback = 14) {
+  const n = parseInt(val, 10);
+  if (!Number.isFinite(n)) return Math.min(14, Math.max(7, Number(fallback) || 14));
+  return Math.min(14, Math.max(7, n));
+}
+
+function hashTrustedToken(rawToken) {
+  return crypto.createHash('sha256').update(String(rawToken || '')).digest('hex');
+}
+
+function parseDeviceLabel(ua = '') {
+  const raw = String(ua || '');
+  let browser = 'Browser';
+  if (/Edg\//i.test(raw)) browser = 'Edge';
+  else if (/Chrome\//i.test(raw) && !/Chromium/i.test(raw)) browser = 'Chrome';
+  else if (/Firefox\//i.test(raw)) browser = 'Firefox';
+  else if (/Safari\//i.test(raw) && !/Chrome\//i.test(raw)) browser = 'Safari';
+
+  let os = 'Device';
+  if (/iPhone/i.test(raw)) os = 'iPhone';
+  else if (/iPad/i.test(raw)) os = 'iPad';
+  else if (/Android/i.test(raw)) os = 'Android';
+  else if (/Windows/i.test(raw)) os = 'Windows';
+  else if (/Macintosh|Mac OS/i.test(raw)) os = 'macOS';
+  else if (/Linux/i.test(raw)) os = 'Linux';
+  return `${browser} · ${os}`.slice(0, 120);
+}
+
+function buildTrustedDeviceCookie(req, deviceId, rawToken, trustDays = 14) {
+  const days = clampTrustDays(trustDays, 14);
+  const secureFlag = isHttpsRequest(req) ? '; Secure' : '';
+  return `apex_trusted_device=${deviceId}.${rawToken}; Path=/; HttpOnly; SameSite=Lax; Max-Age=${days * 86400}${secureFlag}`;
+}
+
+function clearTrustedDeviceCookie(req) {
+  const secureFlag = isHttpsRequest(req) ? '; Secure' : '';
+  return `apex_trusted_device=; Path=/; HttpOnly; SameSite=Lax; Max-Age=0${secureFlag}`;
+}
+
+function getTrustedDeviceCookieParts(req) {
+  const raw = parseCookies(req?.headers?.cookie || '').apex_trusted_device;
+  if (!raw || typeof raw !== 'string') return null;
+  const idx = raw.indexOf('.');
+  if (idx <= 0) return null;
+  const deviceId = raw.slice(0, idx).trim();
+  const token = raw.slice(idx + 1).trim();
+  if (!deviceId || !token) return null;
+  return { deviceId, token };
+}
+
+async function verifyTrustedDeviceCookie(req, userRecord) {
+  if (!userRecord) return null;
+  const parts = getTrustedDeviceCookieParts(req);
+  if (!parts) return null;
+  const rec = await db.getTrustedDevice(parts.deviceId);
+  if (!rec) return null;
+
+  const userKeys = new Set(
+    [userRecord.id, userRecord.uid, userRecord.username]
+      .filter(Boolean)
+      .map(v => String(v).trim().toLowerCase())
+  );
+  const recKeys = [rec.userId, rec.uid, rec.username]
+    .filter(Boolean)
+    .map(v => String(v).trim().toLowerCase());
+  if (!recKeys.some(k => userKeys.has(k))) return null;
+
+  const suppliedHash = hashTrustedToken(parts.token);
+  if (!safeCompare(suppliedHash, rec.tokenHash)) return null;
+  return rec;
+}
+
+async function createTrustedDeviceForUser(req, userRecord, trustDays, clientIp) {
+  const days = clampTrustDays(trustDays, 14);
+  const deviceId = crypto.randomBytes(16).toString('hex');
+  const rawToken = crypto.randomBytes(32).toString('hex');
+  const tokenHash = hashTrustedToken(rawToken);
+  const ua = req.headers?.['user-agent'] || '';
+  const deviceLabel = parseDeviceLabel(ua);
+  const expiresAt = Date.now() + days * 86400 * 1000;
+
+  await db.saveTrustedDevice({
+    deviceId,
+    userId: userRecord.id,
+    uid: userRecord.uid || userRecord.id,
+    username: userRecord.username || userRecord.uid || userRecord.id,
+    email: userRecord.email || '',
+    tokenHash,
+    deviceLabel,
+    userAgent: ua,
+    ipAddress: clientIp || getClientIp(req),
+    trustDays: days,
+    expiresAt
+  });
+
+  await db.insertAuditLog({
+    eventCode: 'TRUSTED-DEVICE-ADD',
+    actorId: userRecord.id,
+    actorEmail: userRecord.email || '',
+    actorRole: userRecord.role || '',
+    ipAddress: clientIp || getClientIp(req),
+    targetResource: `users/${userRecord.id}/trusted_devices/${deviceId}`,
+    details: {
+      device_id: deviceId,
+      device_label: deviceLabel,
+      trust_days: days,
+      expires_at: new Date(expiresAt).toISOString()
+    }
+  });
+
+  return {
+    deviceId,
+    deviceLabel,
+    trustDays: days,
+    expiresAt: new Date(expiresAt).toISOString(),
+    cookieHeader: buildTrustedDeviceCookie(req, deviceId, rawToken, days)
+  };
+}
+
+async function rejectIfAccountExpired(userRecord, req, res, targetResource) {
+  if (!isAccountExpired(userRecord)) return false;
+  const clientIp = getClientIp(req);
+  await revokeUserSessions(userRecord, { includeTrustedDevices: true }).catch(() => {});
+  await db.insertAuditLog({
+    eventCode: 'ACCOUNT-EXPIRED',
+    actorId: userRecord.id,
+    actorEmail: userRecord.email || '',
+    actorRole: userRecord.role || '',
+    ipAddress: clientIp,
+    targetResource,
+    details: {
+      reason: 'account_expired',
+      expires_at: userRecord.account_expires_at,
+      username: userRecord.username || userRecord.id,
+      kind: userRecord.kind || 'external'
+    }
+  });
+  res.status(403).json({
+    error: 'account_expired',
+    code: 'ACCOUNT-EXPIRED',
+    expires_at: userRecord.account_expires_at,
+    message: 'บัญชีผู้ใช้งานของคุณหมดอายุการใช้งานแล้ว กรุณาติดต่อผู้ดูแลโครงการหรือผู้ดูแลระบบ'
+  });
+  return true;
 }
 
 async function issueUserSession(
@@ -477,6 +635,8 @@ router.get('/api/settings/ciam-sso', async (req, res) => {
       smtp_from: s.smtp_from || 'APEX Security <noreply@windowasia.com>',
       email_webhook_url: s.email_webhook_url || '',
       login_otp_external: s.login_otp_external === 'true',
+      trusted_device_enabled: s.trusted_device_enabled !== 'false',
+      trusted_device_days: clampTrustDays(s.trusted_device_days, 14),
       database_mode: db.isUsingPostgres() ? 'postgresql' : 'local-fallback'
     });
   } catch (err) {
@@ -534,6 +694,9 @@ async function handleUpdateCiamSettings(req, res) {
         updates.ciam_idle_warning_seconds = String(warnSec);
       }
     }
+    if (body.trusted_device_days !== undefined) {
+      updates.trusted_device_days = String(clampTrustDays(body.trusted_device_days, 14));
+    }
     const boolFields = [
       'ciam_enabled',
       'break_glass_enabled',
@@ -545,7 +708,8 @@ async function handleUpdateCiamSettings(req, res) {
       'telegram_notify_user_provision',
       'telegram_notify_security_alert',
       'email_enabled',
-      'login_otp_external'
+      'login_otp_external',
+      'trusted_device_enabled'
     ];
     for (const bf of boolFields) {
       if (body[bf] !== undefined) updates[bf] = String(Boolean(body[bf]));
@@ -714,6 +878,8 @@ router.get('/api/auth/session', async (req, res) => {
       app_domain: s.app_domain || 'https://apex.windowasia.com',
       idle_timeout_minutes: Math.max(1, Number(s.ciam_idle_timeout_minutes) || 30),
       idle_warning_seconds: Math.max(10, Number(s.ciam_idle_warning_seconds) || 60),
+      trusted_device_enabled: s.trusted_device_enabled !== 'false',
+      trusted_device_days: clampTrustDays(s.trusted_device_days, 14),
       framework_version: CIAM_FRAMEWORK_VERSION,
       database_mode: db.isUsingPostgres() ? 'postgresql' : 'local-fallback',
       user: isAuthenticated ? req.apexUser : null
@@ -765,6 +931,8 @@ router.get('/api/auth/sso/config', async (req, res) => {
       ciam_base_url: s.ciam_issuer_url || 'https://ciam.windowasia.com',
       client_id: s.ciam_client_id || 'apex-spoke-client',
       idle_timeout_minutes: Math.max(1, Number(s.ciam_idle_timeout_minutes) || 30),
+      trusted_device_enabled: s.trusted_device_enabled !== 'false',
+      trusted_device_days: clampTrustDays(s.trusted_device_days, 14),
       login_button_label: 'เข้าสู่ระบบด้วย Window Asia SSO',
       fallback_ad_available: true
     });
@@ -830,6 +998,10 @@ router.post('/api/auth/login', authRateLimiter, async (req, res) => {
         code: 'SSO-04',
         message: 'บัญชีผู้ใช้งานของคุณถูกระงับการใช้งาน (SSO-04) กรุณาติดต่อผู้ดูแลระบบ'
       });
+    }
+
+    if (await rejectIfAccountExpired(userRecord, req, res, '/api/auth/login')) {
+      return;
     }
 
     const isExternal = isExternalAccount(userRecord);
@@ -957,8 +1129,23 @@ router.post('/api/auth/login', authRateLimiter, async (req, res) => {
       });
     }
 
-    // Optional 2FA OTP Challenge for External or OTP-enabled Local Accounts
-    if (!isAdUser && (userRecord.otp_enabled === true || (isExternal && s.login_otp_external === 'true'))) {
+    // Optional 2FA (TOTP Authenticator or Email OTP) + Trusted Device (7-14 Days)
+    const hasTotpEnrolled = Boolean(userRecord.totp_enabled && userRecord.totp_secret_enc);
+    const requires2fa =
+      !isAdUser &&
+      (userRecord.otp_enabled === true ||
+        hasTotpEnrolled ||
+        (isExternal && s.login_otp_external === 'true'));
+
+    let trustedDeviceMatched = null;
+    if (requires2fa && s.trusted_device_enabled !== 'false') {
+      trustedDeviceMatched = await verifyTrustedDeviceCookie(req, userRecord);
+      if (trustedDeviceMatched) {
+        await db.touchTrustedDevice(trustedDeviceMatched.deviceId, clientIp);
+      }
+    }
+
+    if (requires2fa && !trustedDeviceMatched) {
       const nowIso = new Date().toISOString();
       const pwdVerifiedUntil = new Date(Date.now() + 10 * 60 * 1000).toISOString();
       const preAuthToken = crypto.randomBytes(32).toString('hex');
@@ -968,20 +1155,47 @@ router.post('/api/auth/login', authRateLimiter, async (req, res) => {
         {
           otp_password_verified_at: nowIso,
           otp_password_verified_until: pwdVerifiedUntil,
-          otp_challenge_token_hash: db.hashPassword(preAuthToken)
+          otp_challenge_token_hash: db.hashPassword(preAuthToken),
+          otp_attempts: 0
         },
         userRecord.id
       );
-      const challenge = await notifier.createAndSendOtpChallenge(verifiedUser || userRecord, 'login_2fa', clientIp);
+
+      const availableMethods = hasTotpEnrolled ? ['totp', 'email'] : ['email'];
+      const activeMethod =
+        hasTotpEnrolled && userRecord.preferred_2fa_method !== 'email' ? 'totp' : 'email';
+
+      let challenge = null;
+      if (activeMethod === 'email') {
+        challenge = await notifier.createAndSendOtpChallenge(
+          verifiedUser || userRecord,
+          'login_2fa',
+          clientIp
+        );
+      }
+
+      const maskedEmail = challenge?.masked_email || notifier.maskEmail(userRecord.email || '');
+      const defaultTrustDays = clampTrustDays(s.trusted_device_days, 14);
       res.setHeader('Set-Cookie', buildOtpChallengeCookie(req, preAuthToken, 600));
       return res.json({
         status: 'otp_required',
         otp_required: true,
+        method: activeMethod,
+        available_methods: availableMethods,
+        totp_enabled: hasTotpEnrolled,
+        preferred_2fa_method: userRecord.preferred_2fa_method || (hasTotpEnrolled ? 'totp' : 'email'),
         pre_auth_token: preAuthToken,
         identifier: userRecord.username || userRecord.id,
-        masked_email: challenge.masked_email,
-        expires_at: challenge.expires_at,
-        message: 'กรุณากรอกรหัส OTP 6 หลักที่ส่งไปยังอีเมล/Telegram ของคุณ'
+        masked_email: maskedEmail,
+        expires_at: challenge?.expires_at || pwdVerifiedUntil,
+        trusted_device_enabled: s.trusted_device_enabled !== 'false',
+        trusted_device_default_days: defaultTrustDays,
+        trusted_device_min_days: 7,
+        trusted_device_max_days: 14,
+        message:
+          activeMethod === 'totp'
+            ? 'กรุณากรอกรหัส 6 หลักจากแอป Authenticator (หรือสลับไปใช้ Email OTP)'
+            : 'กรุณากรอกรหัส OTP 6 หลักที่ส่งไปยังอีเมล/Telegram ของคุณ'
       });
     }
 
@@ -998,7 +1212,11 @@ router.post('/api/auth/login', authRateLimiter, async (req, res) => {
     }
 
     const { sessionPayload } = await issueUserSession(req, res, userRecord, {
-      authMethod: usedBreakGlassGateway ? 'break_glass_ad' : 'local_credentials',
+      authMethod: usedBreakGlassGateway
+        ? 'break_glass_ad'
+        : trustedDeviceMatched
+          ? 'local_trusted_device'
+          : 'local_credentials',
       mustChangePassword,
       settings: s
     });
@@ -1015,6 +1233,13 @@ router.post('/api/auth/login', authRateLimiter, async (req, res) => {
         app_code: 'apex',
         is_ad_user: isAdUser,
         must_change_password: mustChangePassword,
+        ...(trustedDeviceMatched
+          ? {
+              trusted_device_used: true,
+              device_id: trustedDeviceMatched.deviceId,
+              device_label: trustedDeviceMatched.deviceLabel
+            }
+          : {}),
         ...(usedBreakGlassGateway ? { gateway: s.break_glass_url || 'http://172.18.0.1:3100' } : {})
       }
     });
@@ -1035,6 +1260,7 @@ router.post('/api/auth/login', authRateLimiter, async (req, res) => {
       must_change_password: mustChangePassword,
       password_expired: passwordExpired,
       password_days_left: daysLeft,
+      trusted_device_used: Boolean(trustedDeviceMatched),
       user: buildAuthUserProfile(userRecord, isAdUser)
     });
   } catch (err) {
@@ -1076,6 +1302,9 @@ router.post('/api/auth/otp/request', authRateLimiter, async (req, res) => {
         details: { reason: 'inactive_account_blocked' }
       });
       return res.status(403).json({ error: 'account_inactive', message: 'บัญชีนี้ถูกระงับการใช้งาน (SSO-04)' });
+    }
+    if (await rejectIfAccountExpired(userRecord, req, res, '/api/auth/otp/request')) {
+      return;
     }
     if (isAdManagedAccount(userRecord)) {
       return res.status(400).json({
@@ -1200,6 +1429,9 @@ router.post('/api/auth/register-first-time', authRateLimiter, async (req, res) =
         details: { reason: 'inactive_account_blocked' }
       });
       return res.status(403).json({ error: 'account_inactive', message: 'บัญชีนี้ถูกระงับการใช้งาน (SSO-04)' });
+    }
+    if (await rejectIfAccountExpired(userRecord, req, res, '/api/auth/register-first-time')) {
+      return;
     }
     if (isAdManagedAccount(userRecord)) {
       return res.status(403).json({
@@ -1374,7 +1606,7 @@ router.post('/api/auth/register-first-time', authRateLimiter, async (req, res) =
 });
 
 /**
- * 2FA OTP Verification Step for Local / External Logins
+ * 2FA Verification Step (Email OTP or TOTP Authenticator) + Trusted Device (7-14 Days)
  */
 router.post('/api/auth/otp/verify', authRateLimiter, async (req, res) => {
   try {
@@ -1384,7 +1616,7 @@ router.post('/api/auth/otp/verify', authRateLimiter, async (req, res) => {
     });
     if (!passedGuards) return;
 
-    const { identifier, otp_code } = req.body || {};
+    const { identifier, otp_code, method, remember_device, trust_days } = req.body || {};
     const cleanId = String(identifier || '').trim();
     const code = String(otp_code || '').trim();
     const clientIp = getClientIp(req);
@@ -1411,9 +1643,28 @@ router.post('/api/auth/otp/verify', authRateLimiter, async (req, res) => {
       });
       return res.status(403).json({ error: 'account_inactive', message: 'บัญชีนี้ถูกระงับการใช้งาน (SSO-04)' });
     }
+    if (await rejectIfAccountExpired(userRecord, req, res, '/api/auth/otp/verify')) {
+      return;
+    }
 
-    if (userRecord.otp_code_hash && userRecord.otp_purpose !== 'login_2fa') {
-      const nextAttempts = Number(userRecord.otp_attempts || 0) + 1;
+    const hasTotpEnrolled = Boolean(userRecord.totp_enabled && userRecord.totp_secret_enc);
+    const requestedMethod = String(method || '').trim().toLowerCase();
+    if (requestedMethod && !['totp', 'email'].includes(requestedMethod)) {
+      return res.status(400).json({
+        error: 'invalid_2fa_method',
+        message: 'ช่องทางยืนยันตัวตนไม่ถูกต้อง (รองรับเฉพาะ totp หรือ email)'
+      });
+    }
+    const verifyMethod =
+      requestedMethod === 'totp' ||
+      (!requestedMethod && hasTotpEnrolled && !userRecord.otp_code_hash)
+        ? 'totp'
+        : 'email';
+
+    const attempts = Number(userRecord.otp_attempts || 0);
+
+    if (verifyMethod === 'email' && userRecord.otp_code_hash && userRecord.otp_purpose !== 'login_2fa') {
+      const nextAttempts = attempts + 1;
       await db.updateDoc('users', userRecord.id, { otp_attempts: nextAttempts }, userRecord.id);
       await db.insertAuditLog({
         eventCode: 'OTP-FAIL',
@@ -1423,6 +1674,7 @@ router.post('/api/auth/otp/verify', authRateLimiter, async (req, res) => {
         ipAddress: clientIp,
         targetResource: '/api/auth/otp/verify',
         details: {
+          method: 'email',
           reason: 'otp_purpose_mismatch',
           expected_purpose: 'login_2fa',
           actual_purpose: userRecord.otp_purpose || null,
@@ -1459,37 +1711,75 @@ router.post('/api/auth/otp/verify', authRateLimiter, async (req, res) => {
       });
     }
 
-    if (
-      !userRecord.otp_code_hash ||
-      !userRecord.otp_expires_at ||
-      new Date(userRecord.otp_expires_at).getTime() <= Date.now()
-    ) {
-      return res.status(401).json({
-        error: 'otp_expired',
-        message: 'รหัส OTP หมดอายุหรือยังไม่ได้ขอรหัส กรุณาขอรหัส OTP ใหม่'
-      });
-    }
-
-    const attempts = Number(userRecord.otp_attempts || 0);
     if (attempts >= 5) {
       return res.status(429).json({
         error: 'otp_max_attempts',
-        message: 'กรอกรหัส OTP ผิดเกิน 5 ครั้ง กรุณาขอรหัส OTP ใหม่'
+        message: 'กรอกรหัส 2FA/OTP ผิดเกิน 5 ครั้ง กรุณาเข้าสู่ระบบหรือขอรหัส OTP ใหม่'
       });
     }
 
-    if (!db.verifyPassword(code, userRecord.otp_code_hash)) {
-      await db.updateDoc('users', userRecord.id, { otp_attempts: attempts + 1 }, userRecord.id);
-      await db.insertAuditLog({
-        eventCode: 'OTP-FAIL',
-        actorId: userRecord.id,
-        actorEmail: userRecord.email || cleanId,
-        actorRole: userRecord.role,
-        ipAddress: clientIp,
-        targetResource: '/api/auth/otp/verify',
-        details: { attempts: attempts + 1 }
+    let totpMatchedStep = null;
+
+    if (verifyMethod === 'totp') {
+      if (!hasTotpEnrolled) {
+        return res.status(400).json({
+          error: 'totp_not_enrolled',
+          message: 'บัญชีนี้ยังไม่ได้เปิดใช้งานแอป Authenticator (TOTP)'
+        });
+      }
+      const plainSecret = totp.decryptTotpSecret(userRecord.totp_secret_enc);
+      const totpRes = totp.verifyTotpCode(plainSecret, code, {
+        lastUsedStep: userRecord.totp_last_used_step ?? null
       });
-      return res.status(401).json({ error: 'invalid_otp', message: 'รหัส OTP ไม่ถูกต้อง' });
+      if (!totpRes.ok) {
+        await db.updateDoc('users', userRecord.id, { otp_attempts: attempts + 1 }, userRecord.id);
+        await db.insertAuditLog({
+          eventCode: 'OTP-FAIL',
+          actorId: userRecord.id,
+          actorEmail: userRecord.email || cleanId,
+          actorRole: userRecord.role,
+          ipAddress: clientIp,
+          targetResource: '/api/auth/otp/verify',
+          details: {
+            method: 'totp',
+            reason: totpRes.reason,
+            attempts: attempts + 1
+          }
+        });
+        return res.status(401).json({
+          error: totpRes.reason === 'totp_code_replayed' ? 'otp_replayed' : 'invalid_otp',
+          message:
+            totpRes.reason === 'totp_code_replayed'
+              ? 'รหัส Authenticator นี้ถูกใช้งานไปแล้ว กรุณารอรหัสชุดถัดไป (30 วินาที)'
+              : 'รหัส Authenticator (TOTP) 6 หลักไม่ถูกต้อง'
+        });
+      }
+      totpMatchedStep = totpRes.matchedStep;
+    } else {
+      if (
+        !userRecord.otp_code_hash ||
+        !userRecord.otp_expires_at ||
+        new Date(userRecord.otp_expires_at).getTime() <= Date.now()
+      ) {
+        return res.status(401).json({
+          error: 'otp_expired',
+          message: 'รหัส OTP หมดอายุหรือยังไม่ได้ขอรหัส กรุณาขอรหัส OTP ใหม่'
+        });
+      }
+
+      if (!db.verifyPassword(code, userRecord.otp_code_hash)) {
+        await db.updateDoc('users', userRecord.id, { otp_attempts: attempts + 1 }, userRecord.id);
+        await db.insertAuditLog({
+          eventCode: 'OTP-FAIL',
+          actorId: userRecord.id,
+          actorEmail: userRecord.email || cleanId,
+          actorRole: userRecord.role,
+          ipAddress: clientIp,
+          targetResource: '/api/auth/otp/verify',
+          details: { method: 'email', attempts: attempts + 1 }
+        });
+        return res.status(401).json({ error: 'invalid_otp', message: 'รหัส OTP ไม่ถูกต้อง' });
+      }
     }
 
     const clearedUser = await db.updateDoc(
@@ -1502,7 +1792,8 @@ router.post('/api/auth/otp/verify', authRateLimiter, async (req, res) => {
         otp_purpose: null,
         otp_password_verified_at: null,
         otp_password_verified_until: null,
-        otp_challenge_token_hash: null
+        otp_challenge_token_hash: null,
+        ...(totpMatchedStep !== null ? { totp_last_used_step: totpMatchedStep } : {})
       },
       userRecord.id
     );
@@ -1518,11 +1809,19 @@ router.post('/api/auth/otp/verify', authRateLimiter, async (req, res) => {
       mustChangePassword = Boolean(clearedUser.must_change_password) || expiry.expired;
     }
 
+    const extraCookies = [clearOtpChallengeCookie(req)];
+    let trustedInfo = null;
+    if (remember_device === true && s.trusted_device_enabled !== 'false') {
+      const resolvedDays = clampTrustDays(trust_days, Number(s.trusted_device_days) || 14);
+      trustedInfo = await createTrustedDeviceForUser(req, clearedUser, resolvedDays, clientIp);
+      extraCookies.push(trustedInfo.cookieHeader);
+    }
+
     await issueUserSession(req, res, clearedUser, {
-      authMethod: 'local_otp_2fa',
+      authMethod: verifyMethod === 'totp' ? 'local_totp_2fa' : 'local_otp_2fa',
       mustChangePassword,
       settings: s,
-      extraCookies: [clearOtpChallengeCookie(req)]
+      extraCookies
     });
 
     await db.insertAuditLog({
@@ -1532,12 +1831,17 @@ router.post('/api/auth/otp/verify', authRateLimiter, async (req, res) => {
       actorRole: clearedUser.role,
       ipAddress: clientIp,
       targetResource: '/api/auth/otp/verify',
-      details: { username: clearedUser.username || clearedUser.id }
+      details: {
+        username: clearedUser.username || clearedUser.id,
+        method: verifyMethod,
+        trusted_device_issued: Boolean(trustedInfo),
+        ...(trustedInfo ? { trust_days: trustedInfo.trustDays, device_id: trustedInfo.deviceId } : {})
+      }
     });
 
     if (s.telegram_enabled === 'true' && s.telegram_notify_login === 'true') {
       await notifier.sendTelegramNotification({
-        text: `<b>[APEX Login 2FA OTP]</b> เข้าสู่ระบบสำเร็จ\n• ผู้ใช้: <b>${clearedUser.name}</b> (<code>${clearedUser.username || clearedUser.id}</code>)\n• IP: <code>${clientIp}</code>`,
+        text: `<b>[APEX Login 2FA (${verifyMethod.toUpperCase()})]</b> เข้าสู่ระบบสำเร็จ\n• ผู้ใช้: <b>${clearedUser.name}</b> (<code>${clearedUser.username || clearedUser.id}</code>)\n• IP: <code>${clientIp}</code>`,
         eventType: 'login_otp_verified',
         actor: clearedUser,
         ipAddress: clientIp,
@@ -1547,14 +1851,412 @@ router.post('/api/auth/otp/verify', authRateLimiter, async (req, res) => {
 
     res.json({
       status: 'ok',
-      message: `ยืนยัน OTP และเข้าสู่ระบบสำเร็จในชื่อ ${clearedUser.name}`,
+      method: verifyMethod,
+      message: `ยืนยันตัวตน 2 ชั้นสำเร็จในชื่อ ${clearedUser.name}`,
       must_change_password: mustChangePassword,
       password_expired: passwordExpired,
       password_days_left: daysLeft,
+      trusted_device_issued: Boolean(trustedInfo),
+      trusted_device_expires_at: trustedInfo ? trustedInfo.expiresAt : null,
+      trusted_device_days: trustedInfo ? trustedInfo.trustDays : null,
       user: buildAuthUserProfile(clearedUser, isAdUser)
     });
   } catch (err) {
     res.status(500).json({ error: 'otp_verify_error', message: err.message });
+  }
+});
+
+// ============================================================================
+// Self-Service 2FA (TOTP Authenticator + Email OTP) & Trusted Device (7-14d)
+// ============================================================================
+
+async function resolveAuthenticatedLocalUser(req, res) {
+  if (!req.apexAuthenticated || !req.apexUser) {
+    res.status(401).json({ error: 'unauthorized', message: 'กรุณาเข้าสู่ระบบก่อนดำเนินการ' });
+    return null;
+  }
+  const users = await db.getCollection('users');
+  const userRecord = users.find(u => u.id === req.apexUser.id);
+  if (!userRecord) {
+    res.status(404).json({ error: 'user_not_found', message: 'ไม่พบบัญชีผู้ใช้' });
+    return null;
+  }
+  if (isAdManagedAccount(userRecord)) {
+    res.status(403).json({
+      error: 'ad_sso_required',
+      message: 'บัญชีพนักงาน AD ใช้การยืนยันตัวตนผ่าน Central IAM SSO ไม่สามารถตั้งค่า 2FA Local/TOTP ได้'
+    });
+    return null;
+  }
+  return userRecord;
+}
+
+router.get('/api/auth/2fa/status', async (req, res) => {
+  try {
+    if (!req.apexAuthenticated || !req.apexUser) {
+      return res.status(401).json({ error: 'unauthorized', message: 'กรุณาเข้าสู่ระบบก่อน' });
+    }
+    const users = await db.getCollection('users');
+    const userRecord = users.find(u => u.id === req.apexUser.id);
+    if (!userRecord) {
+      return res.status(404).json({ error: 'user_not_found' });
+    }
+    const s = await db.getSystemSettings();
+    const isAdUser = isAdManagedAccount(userRecord);
+    const hasTotp = Boolean(userRecord.totp_enabled && userRecord.totp_secret_enc);
+    const devices = await db.listUserTrustedDevices(userRecord);
+    const currentCookie = getTrustedDeviceCookieParts(req);
+
+    res.json({
+      status: 'ok',
+      use_ad_auth: isAdUser,
+      otp_enabled: Boolean(userRecord.otp_enabled),
+      totp_enabled: hasTotp,
+      totp_enrolled_at: userRecord.totp_enrolled_at || null,
+      preferred_2fa_method: userRecord.preferred_2fa_method || (hasTotp ? 'totp' : 'email'),
+      available_methods: isAdUser ? [] : hasTotp ? ['totp', 'email'] : ['email'],
+      account_expires_at: userRecord.account_expires_at || null,
+      trusted_device_enabled: s.trusted_device_enabled !== 'false',
+      trusted_device_days: clampTrustDays(s.trusted_device_days, 14),
+      trusted_devices: devices.map(d => ({
+        ...d,
+        is_current: Boolean(currentCookie && currentCookie.deviceId === d.device_id)
+      }))
+    });
+  } catch (err) {
+    res.status(500).json({ error: '2fa_status_error', message: err.message });
+  }
+});
+
+router.post('/api/auth/totp/setup', async (req, res) => {
+  try {
+    const userRecord = await resolveAuthenticatedLocalUser(req, res);
+    if (!userRecord) return;
+    const secret = totp.generateTotpSecret(20);
+    const accountName = userRecord.username || userRecord.uid || userRecord.email || userRecord.id;
+    const issuer = 'APEX Window Asia';
+    const otpauthUri = totp.buildOtpAuthUri({ issuer, accountName, secretBase32: secret });
+    const qrSvg = totp.generateQrSvg(otpauthUri, { size: 220, margin: 4 });
+
+    await db.updateDoc(
+      'users',
+      userRecord.id,
+      { totp_pending_secret_enc: totp.encryptTotpSecret(secret) },
+      userRecord.id
+    );
+
+    res.json({
+      status: 'ok',
+      issuer,
+      account_name: accountName,
+      manual_secret: totp.formatManualSecret(secret),
+      otpauth_uri: otpauthUri,
+      qr_svg: qrSvg
+    });
+  } catch (err) {
+    res.status(500).json({ error: 'totp_setup_error', message: err.message });
+  }
+});
+
+router.post('/api/auth/totp/verify-setup', async (req, res) => {
+  try {
+    const userRecord = await resolveAuthenticatedLocalUser(req, res);
+    if (!userRecord) return;
+    const code = String(req.body?.totp_code || req.body?.otp_code || '').trim();
+    if (!code) {
+      return res.status(400).json({ error: 'missing_totp', message: 'กรุณากรอกรหัส 6 หลักจากแอป Authenticator' });
+    }
+    if (!userRecord.totp_pending_secret_enc) {
+      return res.status(400).json({ error: 'no_pending_totp', message: 'กรุณากดสร้าง QR Code ใหม่ก่อนยืนยัน' });
+    }
+
+    const plainSecret = totp.decryptTotpSecret(userRecord.totp_pending_secret_enc);
+    const check = totp.verifyTotpCode(plainSecret, code);
+    if (!check.ok) {
+      return res.status(400).json({
+        error: 'invalid_totp',
+        message: 'รหัส 6 หลักจากแอป Authenticator ไม่ถูกต้อง กรุณาตรวจสอบเวลาบนมือถือแล้วลองใหม่'
+      });
+    }
+
+    const nowIso = new Date().toISOString();
+    await db.updateDoc(
+      'users',
+      userRecord.id,
+      {
+        totp_secret_enc: userRecord.totp_pending_secret_enc,
+        totp_pending_secret_enc: null,
+        totp_enabled: true,
+        otp_enabled: true,
+        preferred_2fa_method: 'totp',
+        totp_enrolled_at: nowIso,
+        totp_last_used_step: check.matchedStep
+      },
+      userRecord.id
+    );
+
+    await db.insertAuditLog({
+      eventCode: 'TOTP-ENROLL',
+      actorId: userRecord.id,
+      actorEmail: userRecord.email || '',
+      actorRole: userRecord.role,
+      ipAddress: getClientIp(req),
+      targetResource: `users/${userRecord.id}`,
+      details: { username: userRecord.username || userRecord.id, preferred_2fa_method: 'totp' }
+    });
+
+    res.json({
+      status: 'ok',
+      totp_enabled: true,
+      preferred_2fa_method: 'totp',
+      totp_enrolled_at: nowIso,
+      message: 'ผูกแอป Authenticator (TOTP) เรียบร้อยแล้ว และตั้งเป็นช่องทาง 2FA หลักของคุณ'
+    });
+  } catch (err) {
+    res.status(500).json({ error: 'totp_verify_setup_error', message: err.message });
+  }
+});
+
+router.post('/api/auth/2fa/preference', async (req, res) => {
+  try {
+    const userRecord = await resolveAuthenticatedLocalUser(req, res);
+    if (!userRecord) return;
+    const method = String(req.body?.method || '').trim().toLowerCase();
+    if (!['totp', 'email'].includes(method)) {
+      return res.status(400).json({
+        error: 'invalid_2fa_method',
+        message: 'ช่องทาง 2FA ต้องเป็น totp หรือ email เท่านั้น'
+      });
+    }
+    if (method === 'totp' && !(userRecord.totp_enabled && userRecord.totp_secret_enc)) {
+      return res.status(400).json({
+        error: 'totp_not_enrolled',
+        message: 'กรุณาผูกแอป Authenticator (TOTP) ก่อนเลือกใช้เป็นช่องทางหลัก'
+      });
+    }
+    await db.updateDoc('users', userRecord.id, { preferred_2fa_method: method }, userRecord.id);
+    await db.insertAuditLog({
+      eventCode: '2FA-PREF-UPDATE',
+      actorId: userRecord.id,
+      actorEmail: userRecord.email || '',
+      actorRole: userRecord.role,
+      ipAddress: getClientIp(req),
+      targetResource: `users/${userRecord.id}`,
+      details: { preferred_2fa_method: method }
+    });
+    res.json({
+      status: 'ok',
+      preferred_2fa_method: method,
+      message:
+        method === 'totp'
+          ? 'ตั้งค่าช่องทาง 2FA หลักเป็น Authenticator App (TOTP) แล้ว'
+          : 'ตั้งค่าช่องทาง 2FA หลักเป็น Email OTP แล้ว'
+    });
+  } catch (err) {
+    res.status(500).json({ error: '2fa_pref_error', message: err.message });
+  }
+});
+
+router.post('/api/auth/totp/disable', async (req, res) => {
+  try {
+    const userRecord = await resolveAuthenticatedLocalUser(req, res);
+    if (!userRecord) return;
+    const pwd = String(req.body?.password || '');
+    if (!pwd) {
+      return res.status(400).json({ error: 'missing_password', message: 'กรุณายืนยันรหัสผ่านปัจจุบันก่อนยกเลิก Authenticator' });
+    }
+    const s = await db.getSystemSettings();
+    let pwdOk = false;
+    if (userRecord.password_hash) {
+      pwdOk = db.verifyPassword(pwd, userRecord.password_hash);
+    } else if (isPrimaryAdminUser(userRecord) && s.admin_password_hash) {
+      pwdOk = db.verifyPassword(pwd, s.admin_password_hash);
+    }
+    if (!pwdOk) {
+      return res.status(401).json({ error: 'invalid_password', message: 'รหัสผ่านปัจจุบันไม่ถูกต้อง' });
+    }
+
+    await db.updateDoc(
+      'users',
+      userRecord.id,
+      {
+        totp_enabled: false,
+        totp_secret_enc: null,
+        totp_pending_secret_enc: null,
+        totp_last_used_step: null,
+        totp_enrolled_at: null,
+        preferred_2fa_method: 'email'
+      },
+      userRecord.id
+    );
+    await db.deleteUserTrustedDevices([userRecord.id, userRecord.uid, userRecord.username, userRecord.email]).catch(() => {});
+
+    await db.insertAuditLog({
+      eventCode: 'TOTP-DISABLE',
+      actorId: userRecord.id,
+      actorEmail: userRecord.email || '',
+      actorRole: userRecord.role,
+      ipAddress: getClientIp(req),
+      targetResource: `users/${userRecord.id}`,
+      details: { username: userRecord.username || userRecord.id }
+    });
+
+    res.setHeader('Set-Cookie', clearTrustedDeviceCookie(req));
+    res.json({
+      status: 'ok',
+      totp_enabled: false,
+      preferred_2fa_method: 'email',
+      message: 'ยกเลิกการผูก Authenticator (TOTP) และอุปกรณ์ที่จดจำไว้ทั้งหมดเรียบร้อยแล้ว'
+    });
+  } catch (err) {
+    res.status(500).json({ error: 'totp_disable_error', message: err.message });
+  }
+});
+
+router.get('/api/auth/trusted-devices', async (req, res) => {
+  try {
+    if (!req.apexAuthenticated || !req.apexUser) {
+      return res.status(401).json({ error: 'unauthorized' });
+    }
+    const devices = await db.listUserTrustedDevices(req.apexUser);
+    const currentCookie = getTrustedDeviceCookieParts(req);
+    res.json({
+      status: 'ok',
+      trusted_devices: devices.map(d => ({
+        ...d,
+        is_current: Boolean(currentCookie && currentCookie.deviceId === d.device_id)
+      }))
+    });
+  } catch (err) {
+    res.status(500).json({ error: 'trusted_devices_error', message: err.message });
+  }
+});
+
+router.delete('/api/auth/trusted-devices/:deviceId', async (req, res) => {
+  try {
+    if (!req.apexAuthenticated || !req.apexUser) {
+      return res.status(401).json({ error: 'unauthorized' });
+    }
+    const deviceId = String(req.params.deviceId || '').trim();
+    const removed = await db.deleteTrustedDevice(deviceId, req.apexUser.id);
+    if (!removed) {
+      return res.status(404).json({ error: 'device_not_found', message: 'ไม่พบอุปกรณ์ที่ต้องการยกเลิก' });
+    }
+    await db.insertAuditLog({
+      eventCode: 'TRUSTED-DEVICE-REVOKE',
+      actorId: req.apexUser.id,
+      actorEmail: req.apexUser.email || '',
+      actorRole: req.apexUser.role,
+      ipAddress: getClientIp(req),
+      targetResource: `users/${req.apexUser.id}/trusted_devices/${deviceId}`,
+      details: { scope: 'single_device', device_id: deviceId }
+    });
+    const currentCookie = getTrustedDeviceCookieParts(req);
+    if (currentCookie && currentCookie.deviceId === deviceId) {
+      res.setHeader('Set-Cookie', clearTrustedDeviceCookie(req));
+    }
+    res.json({ status: 'ok', message: 'ยกเลิกการจดจำอุปกรณ์เรียบร้อยแล้ว' });
+  } catch (err) {
+    res.status(500).json({ error: 'revoke_device_error', message: err.message });
+  }
+});
+
+router.delete('/api/auth/trusted-devices', async (req, res) => {
+  try {
+    if (!req.apexAuthenticated || !req.apexUser) {
+      return res.status(401).json({ error: 'unauthorized' });
+    }
+    const count = await db.deleteUserTrustedDevices([
+      req.apexUser.id,
+      req.apexUser.uid,
+      req.apexUser.username,
+      req.apexUser.email
+    ]);
+    await db.insertAuditLog({
+      eventCode: 'TRUSTED-DEVICE-REVOKE',
+      actorId: req.apexUser.id,
+      actorEmail: req.apexUser.email || '',
+      actorRole: req.apexUser.role,
+      ipAddress: getClientIp(req),
+      targetResource: `users/${req.apexUser.id}/trusted_devices`,
+      details: { scope: 'all_devices', revoked_count: count }
+    });
+    res.setHeader('Set-Cookie', clearTrustedDeviceCookie(req));
+    res.json({ status: 'ok', revoked_count: count, message: 'ยกเลิกการจดจำอุปกรณ์ทั้งหมดเรียบร้อยแล้ว' });
+  } catch (err) {
+    res.status(500).json({ error: 'revoke_all_devices_error', message: err.message });
+  }
+});
+
+router.post('/api/v1/users/:id/reset-totp', async (req, res) => {
+  try {
+    if (!req.apexUser?.permissions?.includes('users')) {
+      return res.status(403).json({ error: 'forbidden', message: 'เฉพาะผู้ดูแลระบบเท่านั้น' });
+    }
+    const users = await db.getCollection('users');
+    const target = users.find(u => u.id === req.params.id);
+    if (!target) {
+      return res.status(404).json({ error: 'user_not_found', message: 'ไม่พบบัญชีผู้ใช้' });
+    }
+    await db.updateDoc(
+      'users',
+      target.id,
+      {
+        totp_enabled: false,
+        totp_secret_enc: null,
+        totp_pending_secret_enc: null,
+        totp_last_used_step: null,
+        totp_enrolled_at: null,
+        preferred_2fa_method: 'email'
+      },
+      req.apexUser.id
+    );
+    await db.deleteUserTrustedDevices([target.id, target.uid, target.username, target.email]).catch(() => {});
+    await db.insertAuditLog({
+      eventCode: 'TOTP-RESET',
+      actorId: req.apexUser.id,
+      actorEmail: req.apexUser.email || '',
+      actorRole: req.apexUser.role,
+      ipAddress: getClientIp(req),
+      targetResource: `users/${target.id}`,
+      details: { target_username: target.username || target.id }
+    });
+    res.json({
+      status: 'ok',
+      message: `รีเซ็ตแอป Authenticator (TOTP) และอุปกรณ์ที่จดจำไว้ของ ${target.name || target.id} เรียบร้อยแล้ว`
+    });
+  } catch (err) {
+    res.status(500).json({ error: 'reset_totp_error', message: err.message });
+  }
+});
+
+router.post('/api/v1/users/:id/revoke-trusted-devices', async (req, res) => {
+  try {
+    if (!req.apexUser?.permissions?.includes('users')) {
+      return res.status(403).json({ error: 'forbidden', message: 'เฉพาะผู้ดูแลระบบเท่านั้น' });
+    }
+    const users = await db.getCollection('users');
+    const target = users.find(u => u.id === req.params.id);
+    if (!target) {
+      return res.status(404).json({ error: 'user_not_found', message: 'ไม่พบบัญชีผู้ใช้' });
+    }
+    const count = await db.deleteUserTrustedDevices([target.id, target.uid, target.username, target.email]);
+    await db.insertAuditLog({
+      eventCode: 'TRUSTED-DEVICE-REVOKE',
+      actorId: req.apexUser.id,
+      actorEmail: req.apexUser.email || '',
+      actorRole: req.apexUser.role,
+      ipAddress: getClientIp(req),
+      targetResource: `users/${target.id}/trusted_devices`,
+      details: { scope: 'admin_revoke_all', target_username: target.username || target.id, revoked_count: count }
+    });
+    res.json({
+      status: 'ok',
+      revoked_count: count,
+      message: `ยกเลิกอุปกรณ์ที่จดจำไว้ของ ${target.name || target.id} (${count} อุปกรณ์) เรียบร้อยแล้ว`
+    });
+  } catch (err) {
+    res.status(500).json({ error: 'revoke_user_devices_error', message: err.message });
   }
 });
 
@@ -1664,6 +2366,7 @@ router.post('/api/auth/local/change-password', async (req, res) => {
       },
       userRecord.id
     );
+    await db.deleteUserTrustedDevices([userRecord.id, userRecord.uid, userRecord.username, userRecord.email]).catch(() => {});
 
     // Update active session flag
     const cookies = parseCookies(req.headers.cookie || '');
@@ -2046,6 +2749,9 @@ async function handleSsoCallback(req, res) {
         code: 'SSO-04',
         message: 'บัญชีผู้ใช้งานของคุณถูกระงับการใช้งานในระบบ APEX กรุณาติดต่อผู้ดูแลระบบ'
       });
+    }
+    if (await rejectIfAccountExpired(userRecord, req, res, '/api/auth/sso/callback')) {
+      return;
     }
 
     await db.updateDoc(
