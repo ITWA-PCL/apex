@@ -200,6 +200,7 @@ async function resolveRequestUser(req, res, next) {
     }
 
     if (sessionData && sessionData.expiresAt && Date.now() > Number(sessionData.expiresAt)) {
+      req.apexExpiredSession = sessionData;
       ssoSessions.delete(sessionToken);
       await db.deleteSession(sessionToken);
       sessionData = null;
@@ -216,6 +217,7 @@ async function resolveRequestUser(req, res, next) {
         new Date(sessionData.authenticatedAt || nowMs).getTime();
 
       if (nowMs - lastAct > idleLimitMs) {
+        req.apexExpiredSession = sessionData;
         ssoSessions.delete(sessionToken);
         await db.deleteSession(sessionToken);
         req.apexSessionExpiredReason = 'idle_timeout';
@@ -285,6 +287,7 @@ async function resolveRequestUser(req, res, next) {
 
     // Account Expiry Guard: Evict ALL sessions & trusted devices across every device once account_expires_at has passed
     if (isAccountExpired(matchedUser)) {
+      if (sessionData) req.apexExpiredSession = sessionData;
       if (sessionToken) {
         ssoSessions.delete(sessionToken);
         await db.deleteSession(sessionToken);
@@ -319,6 +322,7 @@ async function resolveRequestUser(req, res, next) {
       const invMs = Date.parse(String(matchedUser.sessions_invalidated_at));
       const sessAuthMs = Date.parse(String(sessionData.authenticatedAt || ''));
       if (Number.isFinite(invMs) && (!Number.isFinite(sessAuthMs) || sessAuthMs <= invMs)) {
+        req.apexExpiredSession = sessionData;
         if (sessionToken) {
           ssoSessions.delete(sessionToken);
           await db.deleteSession(sessionToken);
@@ -375,6 +379,8 @@ async function resolveRequestUser(req, res, next) {
       canWrite,
       canFin,
       authenticated: true,
+      auth_method: sessionData?.authMethod || (gatewayUserId || gatewayEmail ? 'gateway_proxy' : 'local'),
+      launch_origin: sessionData?.launchOrigin === 'portal' ? 'portal' : 'direct',
       realUserId: matchedUser.id
     };
 

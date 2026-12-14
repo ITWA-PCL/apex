@@ -223,38 +223,31 @@
 
 ## Latest Handoff Status (จุดพักงานล่าสุด — พร้อมกลับมาทำต่อได้ทันที)
 
-- **วันที่ / เวลาบันทึกส่งมอบ:** `2026-12-08 16:41 (+07:00)`
+- **วันที่ / เวลาบันทึกส่งมอบ:** `2026-12-15 01:35 (+07:00)`
 - **ผู้ส่งมอบงานล่าสุด:** Lead Security & Core Architect (คุณ — Track A ร่วมกับ Antigravity AI)
 - **ชื่อโปรเจกต์หลัก:** **APEX** (`https://apex.windowasia.com` — ระบบควบคุมงานติดตั้งประตู-หน้าต่าง)
 - **โฟลเดอร์หลักของโปรเจกต์บนเครื่อง Local (ทั้งเครื่องคุณและเครื่อง CFO):** **`D:\Python\APEX`**
 - **โฟลเดอร์ Production บน Hostinger VPS:** **`/var/www/Apex`**
 - **Git Remote ของบริษัท:** `https://github.com/ITWA-PCL/apex.git`
 - **Git Branch & Commit ล่าสุด:**
-  - Branch งาน Security รอบนี้ (Track A): **`feat/sec-account-expiry-2fa`** (แตกสาขาใหม่จาก `origin/main` ล่าสุด `b358950` — ไม่ดึงประวัติ `Sec1` ทั้งชุด และไม่ Merge PR #12; ส่งเป็น **Draft PR** เพื่อรอตรวจสอบ CI และทดสอบบน Staging ก่อน Merge/Deploy)
-  - **แพตช์บน `feat/sec-account-expiry-2fa` (`T2.12` — External Dual-Channel 2FA [TOTP + Email OTP], Account Expiry Date & Trusted Device 7–14 Days):**
-    - **Zero-Dependency TOTP & QR SVG Engine ([totp.js](file:///d:/Python/APEX/app/src/security/totp.js)):** RFC 6238 HMAC-SHA1 TOTP (Replay-Step Guard + AES-256-GCM Secret Encryption) และ Pure-JS ISO/IEC 18004 QR SVG Generator (Versions 1–10) โดยไม่เพิ่ม npm dependency
-    - **Dual-Channel 2FA Choice (`TOTP` + `Email OTP`):** ผู้ใช้ External/Local ที่ผูกแอป Authenticator แล้วสามารถสลับเลือกใช้ได้ทั้ง `totp` และ `email` บนหน้าจอยืนยัน 2FA และตั้งค่าช่องทางหลักได้ผ่าน Modal `🛡️ 2FA & อุปกรณ์` (`/api/auth/2fa/*`, `/api/auth/totp/*`, `/api/v1/users/:id/reset-totp`)
-    - **Account Expiry Date (`ACCOUNT-EXPIRED`):** กำหนดวันหมดอายุบัญชีตามสัญญา (`account_expires_at`) ตรวจบังคับทั้งตอน Login, OTP, Registration, SSO Callback และ Session Middleware ([rbac.js](file:///d:/Python/APEX/app/src/security/rbac.js), [ciam.js](file:///d:/Python/APEX/app/src/security/ciam.js), [collections-api.js](file:///d:/Python/APEX/app/src/workflow/collections-api.js)) พร้อมเตะ Session & Trusted Devices ทันทีเมื่อหมดอายุ
-    - **Trusted Device (7–14 วัน):** ตาราง `trusted_devices` ใน [postgres.js](file:///d:/Python/APEX/app/src/db/postgres.js) + HttpOnly Cookie `apex_trusted_device` (SHA-256 hashed, จำกัดช่วง 7–14 วัน) **ปิดเป็นค่าเริ่มต้น (`trusted_device_enabled: 'false'`, fail-closed หากไม่มีค่า)** ต้องอนุมัติเปิดใช้ก่อน และ Revoke อัตโนมัติเมื่อเปลี่ยนรหัสผ่าน/ปิด TOTP/หมดอายุ พร้อม UI ใน [ciam-admin-panel.js](file:///d:/Python/APEX/app/public/js/ciam-admin-panel.js) & [index.html](file:///d:/Python/APEX/app/public/index.html)
-    - **Strict Date Validation & Non-Resurrection on Renewal:** ปฏิเสธวันที่ไม่มีจริง (เช่น `2027-02-29`) ด้วย `400 invalid_expiry_date`, บีบอายุ Session/Trusted Device ตาม `account_expires_at`, และบันทึก `sessions_invalidated_at` เพื่อยืนยันว่า Session เดิม (รวมถึงเครื่องที่ไม่ได้ใช้งานระหว่างหมดอายุ) ไม่สามารถกลับมาใช้ได้หลังต่ออายุบัญชี
-    - **Docs-as-Code & Tests:** อัปเดต [02-business-flows.md](file:///d:/Python/APEX/Docs/blueprint/02-business-flows.md)–[05-decisions-and-gotchas.md](file:///d:/Python/APEX/Docs/blueprint/05-decisions-and-gotchas.md) (Zero Secrets) และเพิ่ม **Section 14** ใน [verify-local.js](file:///d:/Python/APEX/scripts/verify-local.js)
-  - **แพตช์ก่อนหน้าบน `Sec1` (`f2c7c31` — CIAM v2.16.0 Compliance, Canonical `Username = User ID` & `U01` → `admin`):**
-    - **Canonical `Username = User ID` & `U01` → `admin` Migration:** ย้ายบัญชีผู้ดูแลระบบเดิม `U01` (รวมกรณีที่เคยถูกแก้เป็น `Patinun.T`) เป็นบัญชี Local Admin มาตรฐาน `admin` (`id = uid = username = 'admin'`, `use_ad_auth: false`) โดยคง `password_hash` เดิมไว้ใน [postgres.js](file:///d:/Python/APEX/app/src/db/postgres.js) เพื่อเปิดทางให้สร้างผู้ใช้ `Patinun.T` (`use_ad_auth: true`) แยกเป็นบัญชี AD ส่วนตัวได้โดยตรง และบังคับ `id = uid = username` ใน [collections-api.js](file:///d:/Python/APEX/app/src/workflow/collections-api.js), [ciam.js](file:///d:/Python/APEX/app/src/security/ciam.js), [index.html](file:///d:/Python/APEX/app/public/index.html) และ [apex-cloud-bridge.js](file:///d:/Python/APEX/app/public/js/apex-cloud-bridge.js)
-    - **Clock-Skew-Proof HMAC Login Challenge (v2.16.0 หมวด F.4–F.5):** เพิ่ม `GET /api/v1/auth/login-challenge` (`Cache-Control: no-store`), ตรวจสอบ `delta >= 350ms` + หมดอายุ 24 ชม. (`X-Challenge-Expired: 1`) + Monotonic fallback `client_elapsed_ms` และตั้ง `id="username"` / `autocomplete="username"` & `current-password` ใน [ciam-admin-panel.js](file:///d:/Python/APEX/app/public/js/ciam-admin-panel.js)
-    - **Configurable Per-App Idle Timeout (v2.14.0–v2.15.0 หมวด H):** เพิ่ม `ciam_idle_timeout_minutes` (default `30`), `ciam_idle_warning_seconds` (default `60`), คอลัมน์ `last_activity_at` ใน `active_sessions`, Middleware ตรวจสอบใน [rbac.js](file:///d:/Python/APEX/app/src/security/rbac.js) (`401` + `X-Session-Expired: idle_timeout` + Audit `TO-01`), `POST /api/auth/session/keepalive` และ Warning Countdown Modal 60 วินาที
-    - **Framework Version `2.16.0`, Mandatory Audit IP & AI Copilot (v2.13.0–v2.15.0):** ส่ง `framework_version: "2.16.0"` + Header `X-CIAM-Framework-Version`, รองรับ `password` + `must_change_password` ใน `POST /api/v1/directory/accounts`, บังคับ `transaction_logs.ip_address NOT NULL` + `idx_tx_logs_ip`, และเพิ่ม `GET/PUT /api/settings/ai`, `POST /api/settings/ai/test`, `POST /api/ai/chat` + DLP Redaction ใน [copilot.js](file:///d:/Python/APEX/app/src/security/copilot.js)
-    - **Mandatory In-App System Blueprint & Docs-as-Code (v2.16.0 หมวด I):** สร้าง `Docs/blueprint/` 5 ไฟล์ (`01-architecture.md`–`05-decisions-and-gotchas.md`) พร้อม Mermaid Diagrams & Zero Secrets, Mount เข้า [docker-compose.yml](file:///d:/Python/APEX/docker-compose.yml), เพิ่ม Admin-Only API [blueprint.js](file:///d:/Python/APEX/app/src/security/blueprint.js), แท็บ System Blueprint ใน `#v-settings`, และกฎ "No Doc, No Done" ใน [AGENTS.md](file:///d:/Python/APEX/AGENTS.md) และ [CLAUDE.md](file:///d:/Python/APEX/CLAUDE.md)
-    - **`scripts/verify-local.js`:** เพิ่ม **Section 13** ทดสอบครอบคลุมทุกข้อกำหนด v2.16.0, `U01` → `admin`, `Username = User ID`, HMAC Challenge, Idle Timeout `TO-01`, System Blueprint RBAC และ DLP
-  - **แพตช์ก่อนหน้าบน `Sec1` (PR #8 Hardening Round 2 — `fdb1980`):**
-    - `app/src/security/ciam.js` & `app/public/js/ciam-admin-panel.js`: ผูก Password และ 2FA OTP เข้าด้วยกันระดับ Client/Transaction ผ่าน `pre_auth_token` (`otp_challenge_token_hash` + HttpOnly Cookie `apex_otp_challenge`) และ `notifier.js`: `redirect: 'manual'` ป้องกัน HTTPS `307`/`308` redirect ไปยัง `http://`
-  - **แพตช์ก่อนหน้าบน `Sec1` & `main`:**
-    - PR #8 Round 1 (`2e327ee` on `Sec1`): Password-First Window (`otp_password_verified_until`), Purpose Binding (`400 otp_purpose_mismatch` / `403 already_registered`), Mandatory SMTP TLS/STARTTLS (`sendSmtpMail`), และการบังคับ `https://` สำหรับ `email_webhook_url`
-    - PR #7 (`4994ba9` -> Merged on `main` at `e1d1d5d`): มาตรฐานบัญชี 3 ประเภท (`Internal · AD Only`, `Internal · Local`, `External · Local`), First-Time Invite/Register OTP, 2FA Login OTP, และ Telegram Bot/Email/OTP Settings UI
-    - PR #6 (`8cb2bd4` -> Merged on `main` at `0c93d48`): Enterprise User Management, Persistent Session Store, Responsive Login UX, และ CIAM Group C/D Sync
-    - PR #5 (`8477d45` -> Merged on `main` at `0eb5de6`): แก้ปัญหา CIAM Origin IP และ Production SSO Flow (`Chaiwat.N`)
-  - Branch ของ CFO (Track B): `feat/flow-cfo`
-- **สถานะการทดสอบ (Local Compile & Verification บน Branch `feat/sec-account-expiry-2fa`):**
-  - `node scripts/verify-local.js`: **ผ่านครบถ้วน 100% (`0 Errors`, Exit Code 0)** (รวม Sections 1–14: CIAM v2.16.0, `U01`→`admin`, TOTP + Email OTP Dual 2FA, Account Expiry `ACCOUNT-EXPIRED`, และ Trusted Device 7–14 วัน)
+  - Branch ประจำของ Track A: **`Sec1`** (รีเซ็ตใหม่สะอาดบน `origin/main` ล่าสุด `29d2c81` — คง UI บน `main` รวมถึง PR #15 Alignment ครบถ้วน และไม่ดึงประวัติ `f2c7c31` เดิมกลับมา; ปิด PR #12 ที่ค้างและเปิด PR ใหม่ `Sec1` → `main` เพื่อรอตรวจสอบก่อน Merge/Deploy)
+  - Branch เดิม **`feat/sec-account-expiry-2fa`**: เก็บงานค้าง Local (Alignment + ร่าง Login/Logout) ไว้ครบที่ Commit `0aa35eb` บนเครื่อง Local แล้ว (**ยังไม่ลบ Branch เดิม**)
+  - **แพตช์รอบนี้บน `Sec1` (`T2.13` — CIAM Spec v2.19.0 Launch-Origin Login/Logout & Framework Version Alignment):**
+    - **Launch-Origin Tracking & Persistence (`postgres.js`, `ciam.js`):** บันทึก `launchOrigin` (`portal` vs `direct`) ตั้งแต่ `/auth/start?launch=portal`, `/api/auth/sso/login`, และ `handleSsoCallback` (`ciam_launch_*` portal direct launch) ลงใน `ssoSessions` และคอลัมน์ `active_sessions.launch_origin` ใน [postgres.js](file:///d:/Python/APEX/app/src/db/postgres.js) รวมถึงบันทึก `launch_origin` ใน Audit Log `SSO-01`
+    - **Launch-Origin-Aware & Idle-Timeout Full Logout (`ciam.js`, `rbac.js`, `ciam-admin-panel.js`, `apex-cloud-bridge.js`):**
+      - `handleSsoLogout` ใช้ `isSsoSession` (`authMethod === 'ciam_sso'`) และ `ciamActive`:
+        - กรณี `reason === 'idle_timeout'` (SSO Active): สั่ง `${ciamIssuer}/api/v1/oauth/logout?full_logout=1&reason=idle_timeout&post_logout_redirect_uri=.../?reason=idle_timeout`
+        - กรณี Manual Logout (SSO Active): ถ้า `launchOrigin === 'portal'` ส่ง `return_to_portal=1`, ถ้า `launchOrigin === 'direct'` ส่ง `full_logout=1`
+        - กรณี Local Session หรือ Break-Glass Active: คงอยู่ที่ APEX (`/` หรือ `/?reason=idle_timeout`) ไม่เด้งไป CIAM Portal
+      - ปรับ [rbac.js](file:///d:/Python/APEX/app/src/security/rbac.js) เก็บ `req.apexExpiredSession` ก่อนลบ Session ที่หมดอายุเพื่อให้ `POST /api/auth/sso/logout` ตอน Idle Timeout ยังรู้ต้นทาง SSO/Launch Origin และส่ง `auth_method` + `launch_origin` ใน `req.apexUser`
+      - ปรับ [ciam-admin-panel.js](file:///d:/Python/APEX/app/public/js/ciam-admin-panel.js) และ [apex-cloud-bridge.js](file:///d:/Python/APEX/app/public/js/apex-cloud-bridge.js) ให้ `#btnTopLogout`, `performIdleLogout`, และ `handleUnauthorizedRedirect(reason)` ส่งเหตุผล `401` (`X-Session-Expired`) และใช้ `isSafeRedirectUri` จาก Server
+    - **Framework Version `2.19.0` Alignment:** ปรับ `CIAM_FRAMEWORK_VERSION = '2.19.0'` ใน [ciam.js](file:///d:/Python/APEX/app/src/security/ciam.js) และซิงค์ค่าที่รายงานใน `/api/health` ([index.js](file:///d:/Python/APEX/app/index.js)), [blueprint.js](file:///d:/Python/APEX/app/src/security/blueprint.js), และ [ciam-admin-panel.js](file:///d:/Python/APEX/app/public/js/ciam-admin-panel.js) ให้ตรงกัน 100%
+    - **Boundary & Hygiene:** ไม่แก้ `app/public/index.html` (คง UI บน `main` ครบถ้วน) และไม่รวมไฟล์ `Docs/TestQR-2026-10-29.xlsx`
+    - **Docs-as-Code & Tests:** อัปเดต [01-architecture.md](file:///d:/Python/APEX/Docs/blueprint/01-architecture.md)–[05-decisions-and-gotchas.md](file:///d:/Python/APEX/Docs/blueprint/05-decisions-and-gotchas.md) (ADR-08) และเพิ่ม **Section 15** ใน [verify-local.js](file:///d:/Python/APEX/scripts/verify-local.js)
+  - **แพตช์ก่อนหน้าบน `main` (Merged via PR #13, PR #14, PR #15):**
+    - `29d2c81` (PR #15): User Management `#uForm` และ Security Settings `#v-settings` UI alignment
+    - `a0f36ca` (PR #14 — `T2.12`): External Dual-Channel 2FA (`TOTP` + `Email OTP`), `account_expires_at` (`ACCOUNT-EXPIRED`), Trusted Device 7–14 วัน (fail-closed default `false`), Non-Resurrection on Renewal, และ Non-Destructive Rollback Runbook
+    - `b358950` (PR #13 — `T2.11`): CIAM v2.16.0 clean history (`U01`→`admin`, Canonical `Username = User ID`, HMAC Login Challenge, Idle Timeout `TO-01`, System Blueprint, AI Copilot DLP)
 
 ---
 
@@ -318,27 +311,20 @@
 ### 2. ก้าวต่อไปเมื่อกลับมาพัฒนาต่อ (Next Steps When Resuming)
 
 #### ส่วนของคุณ (Track A — Lead Security & Core Architect):
-1. **ติดตามการตรวจและอนุมัติ Pull Request #8 (`Sec1` -> `main`) ที่ `https://github.com/ITWA-PCL/apex/pull/8`:**
-   - รอผู้ตรวจ PR ตรวจสอบ Commit ล่าสุด **`f2c7c31`** (CIAM v2.16.0, `Username = User ID`, `U01` → `admin`) และผล GitHub Actions CI บน PR #8 แล้วอนุมัติ Merge เข้า `main` (**ห้าม Merge หรือ Deploy เองโดยไม่ได้รับคำสั่ง**)
-   - เมื่อกลับมาเริ่ม Session ใหม่ ให้ Commit/Push ไฟล์ `HANDOFF.md` ล่าสุดบนเครื่อง Local หรืออัปเดตตามงานรอบถัดไป
-2. **Deploy ขึ้น Hostinger VPS (`/var/www/Apex`) หลังได้รับอนุมัติและ Merge PR #8 เข้า `main`:**
-   - รันคำสั่ง Deploy บน VPS `/var/www/Apex`:
-     - หลัง Merge เข้า `main`: `cd /var/www/Apex` -> `git pull` -> `docker compose -p apex build apex-app` -> `docker compose -p apex up -d apex-app`
-   - ฝั่ง **Central IAM (`/var/www/Ciam`)**: ตรวจสอบให้แน่ใจว่า **`web`** (`a10638c`) และ **`api`** (`051a7ac`) Deploy แล้วเช่นกัน
-3. **ตรวจสอบหลัง Deploy & ทดสอบ End-to-End Integration:**
-   - ตรวจยืนยัน Auto-Migration `U01` → `admin` (`use_ad_auth: false`) บนฐานข้อมูลจริง และสร้างบัญชี AD ส่วนตัว **`Patinun.T`** (`use_ad_auth: true`, `id = uid = username = 'Patinun.T'`) ใหม่อีกครั้ง
-   - ทดสอบ End-to-End บนระบบจริง: Flow SSO (`Chaiwat.N`, `Patinun.T` via `https://ciam.windowasia.com/portal` และ Logout Redirect), HMAC Login Challenge (`GET /api/v1/auth/login-challenge`), Configurable Idle Timeout & Warning Modal 60s (`TO-01`), System Blueprint Viewer/Export, `framework_version: 2.16.0`, บัญชี 3 ประเภท, First-Time Invite/OTP, 2FA OTP 2 Clients, และ Telegram/SMTP/HTTPS Webhook
+1. **ตรวจสอบและอนุมัติ PR `Sec1` → `main` (CIAM v2.19.0 Launch-Origin Login/Logout & Framework Alignment):**
+   - รอผู้ตรวจ PR ตรวจสอบผล CI (Gitleaks, Trivy, Docker Build) และทดสอบ SSO Launch from Portal vs Direct Launch + Manual Logout (`return_to_portal=1` / `full_logout=1`) + Idle Timeout Full Logout บน Staging ก่อนอนุมัติ Merge และ Deploy Production (**ยังไม่ Merge หรือ Deploy เอง**)
+2. **ทดสอบบน Staging (PostgreSQL แยกจาก Production) และซ้อม Rollback Runbook ก่อน Deploy Production:**
+   - ยืนยันพฤติกรรม SSO เข้า–ออกทั้ง Portal Launch และ Direct Launch, Local Login/Logout, Idle Timeout, หน้า CFO เปิดและบันทึกงานได้, และตรวจเกณฑ์ Staging ของ `T2.12` (2-Device Expiry + Renewal Non-Resurrection, Invalid Calendar Date, Non-Destructive Rollback Runbook)
+3. **ส่วนที่ 2 — Partner Portal (แยกต่างหากสำหรับผู้รับเหมา/ช่างภายนอก):**
+   - แบบสถาปัตยกรรม, ขอบเขต 3 ขั้นตอน และแผนทดสอบ Mock-Data ส่งให้แล้ว — รอการพิจารณา/อนุมัติขอบเขตจากทีมก่อนเริ่มพัฒนา (ไม่อยู่ใน PR นี้)
 
 #### ส่วนของ CFO (Track B — Business Process Lead):
-1. ทำงานต่อเนื่องบน Branch `feat/flow-cfo` ในส่วนของ Flow หน้างาน S1–S8, สูตรการเงิน POC / Cashflow และแบบฟอร์มพิมพ์ `F-00` ถึง `F-18` (อย่าลืมซิงค์กับ `origin/main` ล่าสุดหลัง PR #8 Merge แล้วก่อนดำเนินการ)
+1. ทำงานต่อเนื่องบน Branch `feat/flow-cfo` ในส่วนของ Flow หน้างาน S1–S8, สูตรการเงิน POC / Cashflow และแบบฟอร์มพิมพ์ `F-00` ถึง `F-18` (อย่าลืมซิงค์กับ `origin/main` ล่าสุดเมื่อ PR ด้าน Security ผ่านการตรวจและ Merge แล้ว)
 
 ---
 
 ### 3. ข้อควรระวัง / สิ่งที่บล็อกอยู่ (Blockers & Warnings)
-- **สถานะ Draft PR #14 (`feat/sec-account-expiry-2fa` -> `main`):** โค้ด `T2.12` (External TOTP/Email 2FA, Account Expiry & Trusted Device 7–14 วัน ปิดเป็นค่าเริ่มต้น) แยกสร้างบนสาขาใหม่จาก `origin/main` (`b358950`) และเปิดเป็น **Draft PR #14** (`https://github.com/ITWA-PCL/apex/pull/14`) — **เกณฑ์ก่อนถอด Draft (ยังไม่ Merge หรือ Deploy Production):**
-  1. ทดสอบบน **Staging (PostgreSQL แยกจาก Production)** ด้วยบัญชีทดสอบตามบทบาท: SSO เข้า–ออกได้, หน้า CFO เปิดและบันทึกงานตัวอย่างได้
-  2. ทดสอบ **2-Device Expiry + Renewal Non-Resurrection:** ล็อกอินค้างไว้ 2 เครื่อง → หมดอายุ (เครื่องที่ 2 ไม่ได้ใช้งานช่วงหมดอายุ) → ต่ออายุ → ยืนยันว่าทั้ง 2 เครื่องใช้ Session เดิมไม่ได้ทั้งคู่ และล็อกอินใหม่ได้เมื่อผ่าน MFA
-  3. ทดสอบปฏิเสธวันที่ไม่มีจริง (`2027-02-29`) ด้วย `400`, ทดสอบเพิกถอน Trusted Device แล้วถาม OTP ใหม่ (กรณีเปิดใช้ทดสอบ)
-  4. **ซ้อม Rollback Runbook บน Staging (ไม่ลบตาราง/ข้อมูลเดิม):** ย้อนด้วยอิมเมจ release ก่อนหน้า หรือ revert ทั้ง PR #14, ตรวจรายการแบบไม่เปลี่ยนข้อมูลก่อน, ปิดบัญชีและตัด `active_sessions` ด้วย **รายชื่อบัญชีชุดเดียวกัน (`EXPIRED_NOW` เท่านั้น — ไม่ตัดบัญชีที่ยังไม่หมดอายุ)**, และตรวจวิธีปิดบัญชีที่ทยอยหมดอายุระหว่างใช้โค้ดเก่า
+- **สถานะ PR `Sec1` -> `main`:** เปิดรอตรวจ (ห้าม Merge หรือ Deploy Production จนกว่าจะตรวจและผ่านเกณฑ์ Staging) · PR #12 เดิมถูกปิดแล้วเนื่องจากประวัติ `f2c7c31` เก่ามีข้อขัดแย้งและถูกแทนที่ด้วย PR #13/#14/#15 แล้ว
+- **สถานะ Branch `feat/sec-account-expiry-2fa`:** ยังเก็บไว้บนเครื่อง Local ที่ Commit `0aa35eb` (ยังไม่ลบตามคำสั่ง)
 - **สถานะ Working Tree บนเครื่อง Local (`D:\Python\APEX`):**
   - มีไฟล์ **`Docs/TestQR-2026-10-29.xlsx`** ที่ยังเป็น Untracked File ใน Git (**ห้าม Stage หรือ Commit ไฟล์นี้**)

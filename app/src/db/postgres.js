@@ -285,12 +285,14 @@ async function initDatabase() {
             username VARCHAR(128),
             email VARCHAR(255),
             auth_method VARCHAR(64) DEFAULT 'local',
+            launch_origin VARCHAR(32) DEFAULT 'direct',
             must_change_password BOOLEAN DEFAULT FALSE,
             authenticated_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
             last_activity_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
             expires_at TIMESTAMPTZ NOT NULL
           );
           ALTER TABLE active_sessions ADD COLUMN IF NOT EXISTS last_activity_at TIMESTAMPTZ NOT NULL DEFAULT NOW();
+          ALTER TABLE active_sessions ADD COLUMN IF NOT EXISTS launch_origin VARCHAR(32) DEFAULT 'direct';
           CREATE INDEX IF NOT EXISTS idx_active_sessions_user_id ON active_sessions(user_id);
 
           CREATE TABLE IF NOT EXISTS trusted_devices (
@@ -650,6 +652,7 @@ async function saveSession(sessionId, sessionData = {}) {
     username: String(sessionData.username || sessionData.uid || sessionData.userId || ''),
     email: String(sessionData.email || ''),
     authMethod: String(sessionData.authMethod || 'local'),
+    launchOrigin: sessionData.launchOrigin === 'portal' ? 'portal' : 'direct',
     mustChangePassword: Boolean(sessionData.mustChangePassword),
     authenticatedAt: authIso,
     lastActivityAt: lastActivityAtMs,
@@ -659,14 +662,15 @@ async function saveSession(sessionId, sessionData = {}) {
   if (usePostgres) {
     await pool.query(
       `INSERT INTO active_sessions
-       (session_id, user_id, uid, username, email, auth_method, must_change_password, authenticated_at, last_activity_at, expires_at)
-       VALUES ($1, $2, $3, $4, $5, $6, $7, $8::timestamptz, $9::timestamptz, $10::timestamptz)
+       (session_id, user_id, uid, username, email, auth_method, launch_origin, must_change_password, authenticated_at, last_activity_at, expires_at)
+       VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9::timestamptz, $10::timestamptz, $11::timestamptz)
        ON CONFLICT (session_id) DO UPDATE SET
          user_id = EXCLUDED.user_id,
          uid = EXCLUDED.uid,
          username = EXCLUDED.username,
          email = EXCLUDED.email,
          auth_method = EXCLUDED.auth_method,
+         launch_origin = EXCLUDED.launch_origin,
          must_change_password = EXCLUDED.must_change_password,
          last_activity_at = EXCLUDED.last_activity_at,
          expires_at = EXCLUDED.expires_at`,
@@ -677,6 +681,7 @@ async function saveSession(sessionId, sessionData = {}) {
         normalized.username,
         normalized.email,
         normalized.authMethod,
+        normalized.launchOrigin,
         normalized.mustChangePassword,
         authIso,
         lastActivityIso,
@@ -695,7 +700,7 @@ async function getSession(sessionId) {
   if (!sessionId) return null;
   if (usePostgres) {
     const res = await pool.query(
-      `SELECT session_id, user_id, uid, username, email, auth_method, must_change_password, authenticated_at, last_activity_at, expires_at
+      `SELECT session_id, user_id, uid, username, email, auth_method, launch_origin, must_change_password, authenticated_at, last_activity_at, expires_at
        FROM active_sessions
        WHERE session_id = $1`,
       [sessionId]
@@ -717,6 +722,7 @@ async function getSession(sessionId) {
       username: row.username || row.uid || row.user_id,
       email: row.email || '',
       authMethod: row.auth_method || 'local',
+      launchOrigin: row.launch_origin === 'portal' ? 'portal' : 'direct',
       mustChangePassword: Boolean(row.must_change_password),
       authenticatedAt: authIso,
       lastActivityAt: Number.isFinite(lastActMs) ? lastActMs : Date.now(),
@@ -733,6 +739,7 @@ async function getSession(sessionId) {
   }
   return {
     ...sess,
+    launchOrigin: sess.launchOrigin === 'portal' ? 'portal' : 'direct',
     lastActivityAt: Number(sess.lastActivityAt) || new Date(sess.authenticatedAt || Date.now()).getTime()
   };
 }

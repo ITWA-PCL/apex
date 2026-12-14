@@ -79,8 +79,10 @@
         headers: getHeaders()
       });
       if (res.status === 401) {
+        const out = await res.json().catch(() => null);
+        const expiredReason = res.headers?.get('X-Session-Expired') || out?.reason || '';
         if (currentUser && typeof window.__APEX_ON_401__ === 'function') {
-          window.__APEX_ON_401__();
+          window.__APEX_ON_401__(expiredReason);
         }
         return;
       }
@@ -112,8 +114,9 @@
   async function handleFailedResponse(res, col, fallbackMsg) {
     const out = await res.json().catch(() => null);
     if (res.status === 401) {
+      const expiredReason = res.headers?.get('X-Session-Expired') || out?.reason || '';
       if (currentUser && typeof window.__APEX_ON_401__ === 'function') {
-        window.__APEX_ON_401__();
+        window.__APEX_ON_401__(expiredReason);
       }
     } else if (col) {
       await refreshCollectionFromServer(col);

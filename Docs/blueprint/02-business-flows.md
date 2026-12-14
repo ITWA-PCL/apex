@@ -9,8 +9,8 @@ sequenceDiagram
     participant Server as APEX Backend
     participant CIAM as Central IAM
 
-    User->>Browser: Click SSO Login or Launch from Portal (/auth/start)
-    Browser->>Server: GET /api/auth/sso/login (clears stale session cookie)
+    User->>Browser: Click SSO Login or Launch from Portal (/auth/start?launch=portal)
+    Browser->>Server: GET /api/auth/sso/login (clears stale session cookie, stores launchOrigin)
     Server->>Server: Generate PKCE code_verifier, S256 code_challenge, state
     Server-->>Browser: 302 Redirect -> /oauth/authorize
     Browser->>CIAM: Authenticate AD / Local Portal User
@@ -24,8 +24,37 @@ sequenceDiagram
     alt active === false
         Server-->>Browser: 403 Forbidden (Log SSO-04, NEVER auto-enable)
     else active === true
-        Server->>Server: Save active_sessions + Log SSO-01 + Set HttpOnly apex_session
+        Server->>Server: Save active_sessions (with launch_origin) + Log SSO-01 + Set HttpOnly apex_session
         Server-->>Browser: 302 Redirect -> /
+    end
+```
+
+### 1.1 Launch-Origin-Aware SSO Logout & Idle Timeout Full Logout (v2.19.0)
+
+```mermaid
+sequenceDiagram
+    actor User
+    participant UI as Topbar / Idle Watcher
+    participant RBAC as rbac.js
+    participant API as ciam.js (/api/auth/sso/logout)
+    participant CIAM as Central IAM
+
+    User->>UI: Manual Logout or Idle Timeout
+    UI->>API: POST /api/auth/sso/logout { reason?: "idle_timeout" }
+    RBAC-->>API: Preserve req.apexExpiredSession if session just expired
+    API->>API: Clear apex_session + Log SSO-03 (reason, launch_origin, auth_method)
+    alt reason === "idle_timeout" AND SSO active
+        API-->>UI: { redirect_uri: "CIAM /api/v1/oauth/logout?full_logout=1&reason=idle_timeout&post_logout_redirect_uri=/?reason=idle_timeout" }
+        UI->>CIAM: Full SSO Logout -> Redirect back to /?reason=idle_timeout
+    else Manual Logout AND SSO active AND launchOrigin === "portal"
+        API-->>UI: { redirect_uri: "CIAM /api/v1/oauth/logout?return_to_portal=1&post_logout_redirect_uri=/" }
+        UI->>CIAM: End session & return to CIAM Portal
+    else Manual Logout AND SSO active AND launchOrigin === "direct"
+        API-->>UI: { redirect_uri: "CIAM /api/v1/oauth/logout?full_logout=1&post_logout_redirect_uri=/" }
+        UI->>CIAM: Full SSO Logout -> Redirect back to /
+    else Local Session or Break-Glass Active
+        API-->>UI: { redirect_uri: "/" or "/?reason=idle_timeout" }
+        UI->>UI: Reload Spoke Login Overlay locally
     end
 ```
 
