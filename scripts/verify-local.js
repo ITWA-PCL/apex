@@ -709,21 +709,30 @@ async function runVerification() {
   console.log(' [OK] Spec v2.12.0 CIAM Authority Lock (is_status_locked) & 1-Click Status API verified');
 
   // 11. Enterprise User Management, Persistent Session DB, Complexity, Revocation & Group C Spec
-  async function invokeCiamReq(method, reqPath, { headers = {}, body = null, query = {} } = {}) {
+  async function invokeCiamReq(method, reqPath, { headers = {}, body = null, query = {}, protocol = 'https' } = {}) {
     return new Promise(resolve => {
+      const normalizedHeaders = {};
+      for (const [k, v] of Object.entries(headers || {})) {
+        normalizedHeaders[String(k).toLowerCase()] = v;
+      }
       const req = {
         method,
         path: reqPath,
         url: reqPath,
         originalUrl: reqPath,
+        protocol,
         query,
-        headers,
-        body
+        headers: normalizedHeaders,
+        body,
+        get(name) {
+          return normalizedHeaders[String(name || '').toLowerCase()] || '';
+        }
       };
       const res = {
         statusCode: 200,
         headers: {},
         body: null,
+        redirectedTo: null,
         setHeader(k, v) {
           this.headers[k] = v;
         },
@@ -731,14 +740,25 @@ async function runVerification() {
           this.statusCode = code;
           return this;
         },
+        redirect(codeOrUrl, maybeUrl) {
+          if (typeof codeOrUrl === 'number') {
+            this.statusCode = codeOrUrl;
+            this.redirectedTo = maybeUrl;
+          } else {
+            this.statusCode = 302;
+            this.redirectedTo = codeOrUrl;
+          }
+          resolve({ statusCode: this.statusCode, headers: this.headers, body: this.body, redirectedTo: this.redirectedTo });
+          return this;
+        },
         json(payload) {
           this.body = payload;
-          resolve({ statusCode: this.statusCode, headers: this.headers, body: payload });
+          resolve({ statusCode: this.statusCode, headers: this.headers, body: payload, redirectedTo: this.redirectedTo });
           return this;
         }
       };
       ciamRouter.handle(req, res, () => {
-        resolve({ statusCode: res.statusCode, headers: res.headers, body: res.body });
+        resolve({ statusCode: res.statusCode, headers: res.headers, body: res.body, redirectedTo: res.redirectedTo });
       });
     });
   }
@@ -1551,17 +1571,22 @@ async function runVerification() {
   });
   assert.strictEqual(fastMonotonicRes.statusCode, 400, 'Monotonic fallback client_elapsed_ms < 350 must be rejected');
 
-  // 13c. Framework Version 2.16.0 Handshake, Group C Local Password Provisioning & Mandatory Audit IP
+  // 13c. Framework Version 2.19.0 Handshake, Group C Local Password Provisioning & Mandatory Audit IP
+  assert.strictEqual(ciamRouter.CIAM_FRAMEWORK_VERSION, '2.19.0');
   const ssoCfgRes = await invokeCiamReq('GET', '/api/auth/sso/config');
   assert.strictEqual(ssoCfgRes.statusCode, 200);
-  assert.strictEqual(ssoCfgRes.body.framework_version, '2.16.0');
-  assert.strictEqual(ssoCfgRes.headers['X-CIAM-Framework-Version'], '2.16.0');
+  assert.strictEqual(ssoCfgRes.body.framework_version, '2.19.0');
+  assert.strictEqual(ssoCfgRes.headers['X-CIAM-Framework-Version'], '2.19.0');
+
+  const sessInfoRes = await invokeCiamReq('GET', '/api/auth/session');
+  assert.strictEqual(sessInfoRes.statusCode, 200);
+  assert.strictEqual(sessInfoRes.body.framework_version, '2.19.0');
 
   const dirAliasList = await invokeCiamReq('GET', '/api/directory/accounts', {
     headers: { 'x-management-api-key': 'test_mgmt_key_123', 'x-forwarded-for': '157.173.219.153' }
   });
   assert.strictEqual(dirAliasList.statusCode, 200);
-  assert.strictEqual(dirAliasList.body.framework_version, '2.16.0');
+  assert.strictEqual(dirAliasList.body.framework_version, '2.19.0');
 
   const ciamLocalProvision = await invokeCiamReq('POST', '/api/v1/directory/accounts', {
     headers: { 'x-management-api-key': 'test_mgmt_key_123', 'x-forwarded-for': '157.173.219.153' },
@@ -1678,6 +1703,7 @@ async function runVerification() {
   assert.strictEqual(viewerBpRes.statusCode, 403, 'Non-admin viewer must receive 403 on System Blueprint API');
   const adminBpRes = await invokeBlueprintReq('/api/v1/system/blueprint', { id: 'admin', username: 'admin', role: 'admin', permissions: ['users'] });
   assert.strictEqual(adminBpRes.statusCode, 200, 'Admin must receive 200 on System Blueprint API');
+  assert.strictEqual(adminBpRes.body.framework_version, '2.19.0', 'Blueprint API must report CIAM framework_version 2.19.0');
   assert.strictEqual(adminBpRes.body.sections.length, 5);
   assert.ok(adminBpRes.body.sections.some(s => s.has_mermaid), 'Blueprint must include Mermaid diagrams');
   const adminBpExport = await invokeBlueprintReq('/api/v1/system/blueprint/export', { id: 'admin', username: 'admin', role: 'admin', permissions: ['users'] });
@@ -2247,6 +2273,257 @@ async function runVerification() {
   assert.strictEqual((await probeSessionAuth(freshSessAfterRenewal)).status, 200, 'New session issued after renewal + MFA must work');
 
   console.log(' [OK] External 2FA (TOTP + Email OTP), Account Expiry & Trusted Device (7-14d) verified');
+
+  // 15. CIAM v2.19.0 Launch-Origin Login/Logout & Idle Timeout Full Logout
+  const prevSettingsSnapshot = await db.getSystemSettings();
+  try {
+    await db.updateSystemSettings(
+      {
+        ciam_enabled: 'true',
+        break_glass_enabled: 'false',
+        ciam_issuer_url: 'https://ciam.windowasia.com',
+        app_domain: 'https://apex.windowasia.com',
+        ciam_idle_timeout_minutes: '15'
+      },
+      'admin'
+    );
+
+    // 15a. /auth/start preserves launch=portal vs direct
+    const startPortalRes = await invokeCiamReq('GET', '/auth/start', { query: { launch: 'portal' } });
+    assert.strictEqual(startPortalRes.statusCode, 302);
+    assert.strictEqual(startPortalRes.redirectedTo, '/api/auth/sso/login?launch=portal');
+
+    const startDirectRes = await invokeCiamReq('GET', '/auth/start');
+    assert.strictEqual(startDirectRes.statusCode, 302);
+    assert.strictEqual(startDirectRes.redirectedTo, '/api/auth/sso/login');
+
+    // 15b. active_sessions persistence of launchOrigin across memory cache eviction
+    const portalSessId = 'v219_portal_sso_sess';
+    const directSessId = 'v219_direct_sso_sess';
+    const localSessId = 'v219_local_sess';
+
+    await db.saveSession(portalSessId, {
+      userId: 'admin',
+      uid: 'admin',
+      username: 'admin',
+      email: 'admin@windowasia.com',
+      authMethod: 'ciam_sso',
+      launchOrigin: 'portal',
+      authenticatedAt: new Date().toISOString(),
+      lastActivityAt: Date.now(),
+      expiresAt: Date.now() + 3600 * 1000
+    });
+    await db.saveSession(directSessId, {
+      userId: 'admin',
+      uid: 'admin',
+      username: 'admin',
+      email: 'admin@windowasia.com',
+      authMethod: 'ciam_sso',
+      launchOrigin: 'direct',
+      authenticatedAt: new Date().toISOString(),
+      lastActivityAt: Date.now(),
+      expiresAt: Date.now() + 3600 * 1000
+    });
+    await db.saveSession(localSessId, {
+      userId: 'admin',
+      uid: 'admin',
+      username: 'admin',
+      email: 'admin@windowasia.com',
+      authMethod: 'local_credentials',
+      launchOrigin: 'direct',
+      authenticatedAt: new Date().toISOString(),
+      lastActivityAt: Date.now(),
+      expiresAt: Date.now() + 3600 * 1000
+    });
+
+    // Clear in-memory cache and verify DB getSession retains launchOrigin
+    rbac.ssoSessions.delete(portalSessId);
+    rbac.ssoSessions.delete(directSessId);
+    const loadedPortal = await db.getSession(portalSessId);
+    const loadedDirect = await db.getSession(directSessId);
+    assert.strictEqual(loadedPortal.launchOrigin, 'portal', 'DB getSession must preserve launchOrigin=portal');
+    assert.strictEqual(loadedDirect.launchOrigin, 'direct', 'DB getSession must preserve launchOrigin=direct');
+
+    async function invokeLogoutPipeline(method, reqPath, { headers = {}, body = null, query = {} } = {}) {
+      return new Promise((resolve, reject) => {
+        const normalizedHeaders = {};
+        for (const [k, v] of Object.entries(headers || {})) {
+          normalizedHeaders[String(k).toLowerCase()] = v;
+        }
+        const req = {
+          method,
+          path: reqPath,
+          url: reqPath,
+          originalUrl: reqPath,
+          protocol: 'https',
+          query,
+          headers: normalizedHeaders,
+          body,
+          get(name) {
+            return normalizedHeaders[String(name || '').toLowerCase()] || '';
+          }
+        };
+        const res = {
+          statusCode: 200,
+          headers: {},
+          body: null,
+          redirectedTo: null,
+          setHeader(k, v) {
+            this.headers[k] = v;
+          },
+          status(code) {
+            this.statusCode = code;
+            return this;
+          },
+          redirect(codeOrUrl, maybeUrl) {
+            if (typeof codeOrUrl === 'number') {
+              this.statusCode = codeOrUrl;
+              this.redirectedTo = maybeUrl;
+            } else {
+              this.statusCode = 302;
+              this.redirectedTo = codeOrUrl;
+            }
+            resolve({ statusCode: this.statusCode, headers: this.headers, body: this.body, redirectedTo: this.redirectedTo });
+            return this;
+          },
+          json(payload) {
+            this.body = payload;
+            resolve({ statusCode: this.statusCode, headers: this.headers, body: payload, redirectedTo: this.redirectedTo });
+            return this;
+          }
+        };
+        rbac.resolveRequestUser(req, res, err => {
+          if (err) return reject(err);
+          rbac.enforceApiAuthentication(req, res, () => {
+            ciamRouter.handle(req, res, () => {
+              resolve({ statusCode: res.statusCode, headers: res.headers, body: res.body, redirectedTo: res.redirectedTo });
+            });
+          });
+        });
+      });
+    }
+
+    // 15c. Direct SSO manual logout -> full_logout=1
+    const directLogoutRes = await invokeLogoutPipeline('POST', '/api/auth/sso/logout', {
+      headers: { cookie: `apex_session=${directSessId}`, 'x-forwarded-for': '203.0.113.88' }
+    });
+    assert.strictEqual(directLogoutRes.statusCode, 200);
+    assert.strictEqual(directLogoutRes.body.is_sso, true);
+    assert.strictEqual(directLogoutRes.body.launch_origin, 'direct');
+    assert.strictEqual(
+      directLogoutRes.body.redirect_uri,
+      'https://ciam.windowasia.com/api/v1/oauth/logout?full_logout=1&post_logout_redirect_uri=https%3A%2F%2Fapex.windowasia.com%2F'
+    );
+
+    // 15d. Portal SSO manual logout (memory cache cleared -> loaded from DB) -> return_to_portal=1
+    rbac.ssoSessions.delete(portalSessId);
+    const portalLogoutRes = await invokeLogoutPipeline('POST', '/api/auth/sso/logout', {
+      headers: { cookie: `apex_session=${portalSessId}`, 'x-forwarded-for': '203.0.113.89' }
+    });
+    assert.strictEqual(portalLogoutRes.statusCode, 200);
+    assert.strictEqual(portalLogoutRes.body.is_sso, true);
+    assert.strictEqual(portalLogoutRes.body.launch_origin, 'portal');
+    assert.strictEqual(
+      portalLogoutRes.body.redirect_uri,
+      'https://ciam.windowasia.com/api/v1/oauth/logout?return_to_portal=1&post_logout_redirect_uri=https%3A%2F%2Fapex.windowasia.com%2F'
+    );
+
+    // 15e. Idle timeout logout for Portal SSO -> full_logout=1&reason=idle_timeout even after resolveRequestUser evicts expired session
+    const expiredPortalIdleSessId = 'v219_expired_portal_idle';
+    const expiredPortalPayload = {
+      userId: 'admin',
+      uid: 'admin',
+      username: 'admin',
+      email: 'admin@windowasia.com',
+      authMethod: 'ciam_sso',
+      launchOrigin: 'portal',
+      authenticatedAt: new Date(Date.now() - 40 * 60 * 1000).toISOString(),
+      lastActivityAt: Date.now() - 20 * 60 * 1000, // > 15m idle limit
+      expiresAt: Date.now() + 3600 * 1000
+    };
+    rbac.ssoSessions.set(expiredPortalIdleSessId, expiredPortalPayload);
+    await db.saveSession(expiredPortalIdleSessId, expiredPortalPayload);
+
+    const idlePortalLogoutRes = await invokeLogoutPipeline('POST', '/api/auth/sso/logout', {
+      headers: { cookie: `apex_session=${expiredPortalIdleSessId}`, 'x-forwarded-for': '203.0.113.90' },
+      body: { reason: 'idle_timeout' }
+    });
+    assert.strictEqual(idlePortalLogoutRes.statusCode, 200);
+    assert.strictEqual(idlePortalLogoutRes.body.is_sso, true, 'Expired SSO session metadata must survive into logout handler');
+    assert.strictEqual(idlePortalLogoutRes.body.launch_origin, 'portal');
+    assert.strictEqual(
+      idlePortalLogoutRes.body.redirect_uri,
+      'https://ciam.windowasia.com/api/v1/oauth/logout?full_logout=1&reason=idle_timeout&post_logout_redirect_uri=https%3A%2F%2Fapex.windowasia.com%2F%3Freason%3Didle_timeout'
+    );
+
+    // 15f. Local session manual & idle timeout logout while ciam_enabled=true -> stays on APEX ('/' and '/?reason=idle_timeout')
+    const localManualLogoutRes = await invokeLogoutPipeline('POST', '/api/auth/sso/logout', {
+      headers: { cookie: `apex_session=${localSessId}`, 'x-forwarded-for': '203.0.113.91' }
+    });
+    assert.strictEqual(localManualLogoutRes.statusCode, 200);
+    assert.strictEqual(localManualLogoutRes.body.is_sso, false);
+    assert.strictEqual(localManualLogoutRes.body.redirect_uri, '/');
+
+    const localIdleSessId = 'v219_local_idle_sess';
+    await db.saveSession(localIdleSessId, {
+      userId: 'admin',
+      uid: 'admin',
+      username: 'admin',
+      email: 'admin@windowasia.com',
+      authMethod: 'local_credentials',
+      launchOrigin: 'direct',
+      authenticatedAt: new Date().toISOString(),
+      lastActivityAt: Date.now(),
+      expiresAt: Date.now() + 3600 * 1000
+    });
+    const localIdleLogoutRes = await invokeLogoutPipeline('POST', '/api/auth/sso/logout', {
+      headers: { cookie: `apex_session=${localIdleSessId}`, 'x-forwarded-for': '203.0.113.92' },
+      body: { reason: 'idle_timeout' }
+    });
+    assert.strictEqual(localIdleLogoutRes.statusCode, 200);
+    assert.strictEqual(localIdleLogoutRes.body.is_sso, false);
+    assert.strictEqual(localIdleLogoutRes.body.redirect_uri, '/?reason=idle_timeout');
+
+    // 15g. Break-Glass active SSO logout -> stays on APEX ('/')
+    await db.updateSystemSettings({ break_glass_enabled: 'true' }, 'admin');
+    const bgSsoSessId = 'v219_bg_sso_sess';
+    await db.saveSession(bgSsoSessId, {
+      userId: 'admin',
+      uid: 'admin',
+      username: 'admin',
+      email: 'admin@windowasia.com',
+      authMethod: 'ciam_sso',
+      launchOrigin: 'portal',
+      authenticatedAt: new Date().toISOString(),
+      lastActivityAt: Date.now(),
+      expiresAt: Date.now() + 3600 * 1000
+    });
+    const bgLogoutRes = await invokeLogoutPipeline('POST', '/api/auth/sso/logout', {
+      headers: { cookie: `apex_session=${bgSsoSessId}`, 'x-forwarded-for': '203.0.113.93' }
+    });
+    assert.strictEqual(bgLogoutRes.statusCode, 200);
+    assert.strictEqual(bgLogoutRes.body.is_sso, true);
+    assert.strictEqual(bgLogoutRes.body.redirect_uri, '/');
+
+    // 15h. Verify SSO-03 audit logs record reason, launch_origin, auth_method & non-empty ip_address
+    const sso03Logs = (await db.getAuditLogs(30)).filter(l => l.event_code === 'SSO-03');
+    assert.ok(sso03Logs.some(l => l.details?.launch_origin === 'portal' && l.details?.reason === 'manual' && l.details?.auth_method === 'ciam_sso' && l.ip_address));
+    assert.ok(sso03Logs.some(l => l.details?.launch_origin === 'direct' && l.details?.reason === 'idle_timeout' && l.details?.auth_method === 'local_credentials' && l.ip_address));
+    assert.ok(sso03Logs.some(l => l.details?.launch_origin === 'portal' && l.details?.reason === 'idle_timeout' && l.details?.auth_method === 'ciam_sso' && l.ip_address));
+
+    console.log(' [OK] CIAM v2.19.0 Launch-Origin Login/Logout & Idle Timeout Full Logout verified');
+  } finally {
+    await db.updateSystemSettings(
+      {
+        ciam_enabled: prevSettingsSnapshot.ciam_enabled || 'false',
+        break_glass_enabled: prevSettingsSnapshot.break_glass_enabled || 'false',
+        ciam_issuer_url: prevSettingsSnapshot.ciam_issuer_url || 'https://ciam.windowasia.com',
+        app_domain: prevSettingsSnapshot.app_domain || 'https://apex.windowasia.com',
+        ciam_idle_timeout_minutes: prevSettingsSnapshot.ciam_idle_timeout_minutes || '30'
+      },
+      'admin'
+    );
+  }
 
   console.log('=================================================================');
   console.log(' ✅ ALL LOCAL COMPILE & SECURITY/FINANCE CHECKS PASSED (0 ERRORS)');

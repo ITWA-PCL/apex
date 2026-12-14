@@ -24,6 +24,7 @@ erDiagram
         varchar username
         varchar email
         varchar auth_method
+        varchar launch_origin
         boolean must_change_password
         timestamptz authenticated_at
         timestamptz last_activity_at
@@ -64,7 +65,7 @@ erDiagram
 
 | Group | Method & Path | Auth / RBAC | Purpose |
 | :--- | :--- | :--- | :--- |
-| **Health** | `GET /api/health` | Public | Container & DB mode probe (`framework_version: 2.16.0`) |
+| **Health** | `GET /api/health` | Public | Container & DB mode probe (`framework_version: 2.19.0`) |
 | **Group A** | `GET/PUT/POST /api/settings/ciam-sso` | Admin (`users`) | Read (masked) & update dynamic `system_settings` (`CFG-01`) |
 | **Group A** | `POST /api/settings/ciam-sso/test` (`/test-connection`) | Authenticated | OIDC discovery connectivity & latency check |
 | **Group A** | `POST /api/settings/notifications/test-telegram`, `test-email` | Admin (`users`) | Test notification channels |
@@ -75,7 +76,7 @@ erDiagram
 | **Group B** | `GET /api/auth/trusted-devices`, `DELETE /api/auth/trusted-devices`, `DELETE /api/auth/trusted-devices/:deviceId` | Authenticated | List and revoke remembered trusted devices (7–14 days) |
 | **Group B** | `POST /api/v1/users/:id/reset-totp`, `POST /api/v1/users/:id/revoke-trusted-devices` | Admin (`users`) | Admin TOTP reset & trusted device revocation for any user |
 | **Group B** | `POST /api/auth/session/keepalive`, `POST /api/auth/local/change-password` | Authenticated | Reset idle timer / 90-day local password rotation (`PW_CHANGE`, revokes trusted devices) |
-| **Group B** | `GET /auth/start`, `GET /api/auth/sso/login`, `GET /api/auth/sso/callback`, `GET/POST /api/auth/sso/logout`, `POST /api/auth/sso/break-glass` | Public / Admin | OIDC + PKCE `S256` SSO & Break-Glass toggle |
+| **Group B** | `GET /auth/start`, `GET /api/auth/sso/login`, `GET /api/auth/sso/callback`, `GET/POST /api/auth/sso/logout`, `POST /api/auth/sso/break-glass` | Public / Admin | OIDC + PKCE `S256` SSO (`launch=portal` tracking), Launch-Origin-Aware & Idle-Timeout Full Logout (`return_to_portal=1` / `full_logout=1`), & Break-Glass toggle |
 | **Group C** | `GET/POST /api/v1/directory/accounts` (+ `/api/directory/accounts`), `PUT .../accounts/:id`, `PATCH .../accounts/:username/status` | `X-Management-API-Key` + IP Whitelist | Two-way M2M reconciliation, local password provisioning, 1-Click offboard |
 | **Group D** | `POST /api/settings/ciam-sso/sync-now` | Admin (`users`) | Immediate outbound `FULL_SYNC` with CIAM Hub |
 | **Group E** | `GET /api/v1/ai/copilot/status`, `POST /api/v1/ai/copilot/query`, `GET/PUT /api/settings/ai`, `POST /api/settings/ai/test`, `POST /api/ai/chat` | Admin / Authenticated | Read-Only Zero-Training AI Copilot |

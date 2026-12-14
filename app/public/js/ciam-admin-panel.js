@@ -473,16 +473,40 @@
     return null;
   }
 
-  async function handleUnauthorizedRedirect() {
+  function isSafeRedirectUri(uri) {
+    return (
+      typeof uri === 'string' &&
+      (uri.startsWith('http://') ||
+        uri.startsWith('https://') ||
+        (uri.startsWith('/') && !uri.startsWith('//')))
+    );
+  }
+
+  async function handleUnauthorizedRedirect(reason = '') {
     if (handling401) return;
     handling401 = true;
-    const base = ssoConfig?.ciam_base_url || ciamSettings?.ciam_issuer_url || 'https://ciam.windowasia.com';
-    const portalFallback = ciamSettings?.ciam_portal_url || `${String(base).replace(/\/+$/, '')}/portal`;
+    const cleanReason = String(reason || '').trim().toLowerCase();
+    const base =
+      ssoConfig?.ciam_base_url ||
+      ciamSettings?.ciam_issuer_url ||
+      sessionInfo?.ciam_issuer_url ||
+      'https://ciam.windowasia.com';
+    const appDomain = String(sessionInfo?.app_domain || window.location.origin).replace(/\/+$/, '');
     const ssoActive = Boolean(ssoConfig?.sso_enabled ?? sessionInfo?.ciam_enabled);
     const bgActive = Boolean(ssoConfig?.break_glass_active ?? sessionInfo?.break_glass_enabled);
 
-    if (ssoActive && !bgActive) {
-      window.location.href = portalFallback;
+    if (cleanReason === 'account_expired') {
+      window.location.href = '/?reason=account_expired';
+      return;
+    }
+
+    if (cleanReason === 'idle_timeout') {
+      if (sessionInfo?.user?.auth_method === 'ciam_sso' && ssoActive && !bgActive) {
+        const spokeLoginUrl = `${appDomain}/?reason=idle_timeout`;
+        window.location.href = `${String(base).replace(/\/+$/, '')}/api/v1/oauth/logout?full_logout=1&reason=idle_timeout&post_logout_redirect_uri=${encodeURIComponent(spokeLoginUrl)}`;
+        return;
+      }
+      window.location.href = '/?reason=idle_timeout';
       return;
     }
 
@@ -1659,27 +1683,18 @@
           sessionStorage.removeItem('actAs');
         } catch (_) {}
       };
-      const portalFallback = ciamSettings?.ciam_portal_url || 'https://ciam.windowasia.com/portal';
       try {
         const res = await fetch('/api/auth/sso/logout', { method: 'POST' });
         const out = await res.json().catch(() => null);
         clearActAs();
-        if (out?.redirect_uri && out.redirect_uri !== '/login') {
+        if (isSafeRedirectUri(out?.redirect_uri)) {
           window.location.href = out.redirect_uri;
-          return;
-        }
-        if (sessionInfo?.ciam_enabled) {
-          window.location.href = portalFallback;
           return;
         }
       } catch (_) {
         clearActAs();
-        if (sessionInfo?.ciam_enabled) {
-          window.location.href = portalFallback;
-          return;
-        }
       }
-      window.location.reload();
+      window.location.href = '/';
     });
   }
 
@@ -1703,7 +1718,7 @@
     container.innerHTML = `
       <div class="phead">
         <div>
-          <h2>⚙️ ตั้งค่าระบบ & ความปลอดภัย (System Settings & Central IAM v${esc(s.framework_version || '2.16.0')})</h2>
+          <h2>⚙️ ตั้งค่าระบบ & ความปลอดภัย (System Settings & Central IAM v${esc(s.framework_version || '2.19.0')})</h2>
           <div class="meta">
             บริหารจัดการการเชื่อมต่อ Window Asia Central IAM (SSO), รหัสผ่านผู้ดูแลระบบ, Idle Timeout, AI Copilot และตรวจสอบ Audit Log ตามมาตรฐาน ISO/IEC 27001:2022
           </div>
@@ -2170,7 +2185,7 @@
         container.innerHTML = `
           <div class="phead">
             <div>
-              <h2>📐 System Blueprint (Docs-as-Code · CIAM v${esc(data.framework_version || '2.16.0')})</h2>
+              <h2>📐 System Blueprint (Docs-as-Code · CIAM v${esc(data.framework_version || '2.19.0')})</h2>
               <div class="meta">อัปเดตล่าสุด: ${data.last_updated_at ? new Date(data.last_updated_at).toLocaleString('th-TH') : '–'} · ${sections.length} หมวดเอกสาร (Zero Secrets)</div>
             </div>
             <div class="row">
@@ -2236,6 +2251,7 @@
     let lastActivityAt = Date.now();
     let lastEventAt = 0;
     let isWarnOpen = false;
+    let timer = null;
 
     const onActivity = () => {
       const now = Date.now();
@@ -2255,7 +2271,16 @@
         sessionStorage.removeItem('actAs');
       } catch (_) {}
       try {
-        await fetch('/api/auth/sso/logout', { method: 'POST' });
+        const res = await fetch('/api/auth/sso/logout', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ reason: 'idle_timeout' }),
+        });
+        const out = await res.json().catch(() => null);
+        if (isSafeRedirectUri(out?.redirect_uri)) {
+          window.location.href = out.redirect_uri;
+          return;
+        }
       } catch (_) {}
       window.location.href = '/?reason=idle_timeout';
     }
@@ -2287,6 +2312,8 @@
           await fetch('/api/auth/session/keepalive', { method: 'POST' }).catch(() => {});
         });
         modal.querySelector('#btnLogoutNowIdle')?.addEventListener('click', () => {
+          if (timer) clearInterval(timer);
+          modal.remove();
           performIdleLogout();
         });
       }
@@ -2294,7 +2321,7 @@
       if (cdEl) cdEl.textContent = String(remSeconds);
     }
 
-    const timer = setInterval(() => {
+    timer = setInterval(() => {
       const elapsed = Date.now() - lastActivityAt;
       if (elapsed >= idleLimitMs) {
         clearInterval(timer);

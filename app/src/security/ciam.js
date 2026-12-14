@@ -21,7 +21,7 @@ const { createAuthRateLimiter } = require('./headers');
 
 const router = express.Router();
 
-const CIAM_FRAMEWORK_VERSION = '2.16.0';
+const CIAM_FRAMEWORK_VERSION = '2.19.0';
 const CHALLENGE_MAX_AGE_MS = 24 * 3600 * 1000;
 
 function getChallengeSecret() {
@@ -449,6 +449,7 @@ async function issueUserSession(
     username: userRecord.username || userRecord.uid || userRecord.id,
     email: userRecord.email || `${String(userRecord.id).toLowerCase()}@windowasia.co.th`,
     authMethod,
+    launchOrigin: 'direct',
     authenticatedAt: nowIso,
     lastActivityAt: nowMs,
     expiresAt,
@@ -2444,8 +2445,10 @@ router.get('/auth/start', async (req, res) => {
     return res.redirect(`/api/auth/sso/callback?${qs}`);
   }
   const s = await db.getSystemSettings();
+  const isPortalLaunch = String(req.query?.launch || '').trim().toLowerCase() === 'portal';
+  const launchQs = isPortalLaunch ? '?launch=portal' : '';
   if (s.ciam_enabled === 'true') {
-    return res.redirect('/api/auth/sso/login');
+    return res.redirect(`/api/auth/sso/login${launchQs}`);
   }
   return res.redirect('/');
 });
@@ -2468,7 +2471,8 @@ router.get('/api/auth/sso/login', async (req, res) => {
       codeVerifier,
       redirectUri,
       createdAt: Date.now(),
-      returnTo: req.query.return_to || '/'
+      returnTo: req.query.return_to || '/',
+      launchOrigin: String(req.query?.launch || '').trim().toLowerCase() === 'portal' ? 'portal' : 'direct'
     });
 
     const params = new URLSearchParams({
@@ -2793,6 +2797,13 @@ async function handleSsoCallback(req, res) {
     const ttlMinutes = Math.max(5, Number(s.ciam_session_ttl_minutes) || 480);
     const ssoExpiresAt = clampExpiresAtToAccount(ssoNowMs + ttlMinutes * 60 * 1000, userRecord);
     const maxAgeSeconds = Math.max(1, Math.floor((ssoExpiresAt - ssoNowMs) / 1000));
+    const launchOrigin = (
+      isPortalDirectLaunch ||
+      pkce?.launchOrigin === 'portal' ||
+      String(req.query?.launch || '').trim().toLowerCase() === 'portal'
+    )
+      ? 'portal'
+      : 'direct';
     const sessionId = crypto.randomBytes(32).toString('hex');
     const sessionPayload = {
       userId: userRecord.id,
@@ -2800,6 +2811,7 @@ async function handleSsoCallback(req, res) {
       username: userRecord.username || verifiedSub || userRecord.uid || userRecord.id,
       email: userRecord.email || verifiedEmail,
       authMethod: 'ciam_sso',
+      launchOrigin,
       mustChangePassword: false,
       authenticatedAt: ssoAuthIso,
       lastActivityAt: ssoNowMs,
@@ -2818,6 +2830,7 @@ async function handleSsoCallback(req, res) {
       details: {
         pkce_verified: pkceValid,
         portal_direct_launch: isPortalDirectLaunch,
+        launch_origin: launchOrigin,
         app_code: 'apex',
         sub: verifiedSub,
         client_ip: getClientIp(req),
@@ -2837,36 +2850,61 @@ router.get('/auth/callback', handleSsoCallback);
 
 async function handleSsoLogout(req, res) {
   try {
-    const sess = await clearApexSessionCookie(req, res);
+    const sess = (await clearApexSessionCookie(req, res)) || req.apexExpiredSession || null;
     const s = await db.getSystemSettings();
     const isAdUser = req.apexUser
       ? (req.apexUser.use_ad_auth === true || (req.apexUser.use_ad_auth === undefined && req.apexUser.kind !== 'external'))
       : true;
-    const shouldRedirectToCiam = Boolean(sess?.authMethod === 'ciam_sso' || s.ciam_enabled === 'true' || isAdUser);
+    const isSsoSession = sess?.authMethod === 'ciam_sso';
+    const launchOrigin = isSsoSession && sess?.launchOrigin === 'portal' ? 'portal' : 'direct';
+    const reason = String(req.body?.reason || req.query?.reason || '').trim().toLowerCase();
+    const ciamActive = s.ciam_enabled === 'true' && s.break_glass_enabled !== 'true';
+    const ciamIssuer = (s.ciam_issuer_url || 'https://ciam.windowasia.com').replace(/\/+$/, '');
+    const appDomain = (s.app_domain || `${req.protocol}://${req.get('host')}`).replace(/\/+$/, '');
 
     await db.insertAuditLog({
       eventCode: 'SSO-03',
       actorId: req.apexUser?.id || sess?.userId || 'unknown',
       actorEmail: req.apexUser?.email || sess?.email || '',
       actorRole: req.apexUser?.role || '',
-      ipAddress: getCiamOriginIp(req, { verifiedCiamFlow: true }),
+      ipAddress: getCiamOriginIp(req, { verifiedCiamFlow: isSsoSession }),
       targetResource: '/api/auth/sso/logout',
       details: {
         action: 'user_logout',
+        reason: reason || 'manual',
         is_ad_user: isAdUser,
         auth_method: sess?.authMethod || 'local',
+        launch_origin: launchOrigin,
         client_ip: getClientIp(req)
       }
     });
 
-    const redirectUri = shouldRedirectToCiam
-      ? (s.ciam_portal_url || 'https://ciam.windowasia.com/portal')
-      : '/login';
+    let redirectUri = '/';
+    if (reason === 'idle_timeout') {
+      if (isSsoSession && ciamActive) {
+        const spokeLoginUrl = `${appDomain}/?reason=idle_timeout`;
+        redirectUri = `${ciamIssuer}/api/v1/oauth/logout?full_logout=1&reason=idle_timeout&post_logout_redirect_uri=${encodeURIComponent(spokeLoginUrl)}`;
+      } else {
+        redirectUri = '/?reason=idle_timeout';
+      }
+    } else if (isSsoSession && ciamActive) {
+      const spokeLoginUrl = `${appDomain}/`;
+      if (launchOrigin === 'portal') {
+        redirectUri = `${ciamIssuer}/api/v1/oauth/logout?return_to_portal=1&post_logout_redirect_uri=${encodeURIComponent(spokeLoginUrl)}`;
+      } else {
+        redirectUri = `${ciamIssuer}/api/v1/oauth/logout?full_logout=1&post_logout_redirect_uri=${encodeURIComponent(spokeLoginUrl)}`;
+      }
+    }
 
     if (req.method === 'GET') {
       return res.redirect(redirectUri);
     }
-    res.json({ status: 'ok', redirect_uri: redirectUri });
+    res.json({
+      status: 'ok',
+      redirect_uri: redirectUri,
+      is_sso: isSsoSession,
+      launch_origin: launchOrigin
+    });
   } catch (err) {
     res.status(500).json({ error: 'logout_error', message: err.message });
   }

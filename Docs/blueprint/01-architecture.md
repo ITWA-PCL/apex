@@ -2,7 +2,7 @@
 
 > **System:** APEX (`https://apex.windowasia.com`) — Door & Window Installation Control System
 > **Organization:** Window Asia Public Company Limited
-> **CIAM Compliance:** Enterprise Spoke Integration Spec v2.16.0 (Mode A: Cloud Two-Way)
+> **CIAM Compliance:** Enterprise Spoke Integration Spec v2.19.0 (Mode A: Cloud Two-Way)
 > **Security Standard:** ISO/IEC 27001:2022
 
 ## 1. System Architecture Diagram

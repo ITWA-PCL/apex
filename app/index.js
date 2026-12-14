@@ -47,7 +47,8 @@ app.get('/api/health', async (req, res) => {
     database: db.isUsingPostgres() ? 'postgresql' : 'local-fallback',
     ciam_v2_9_0: true,
     ciam_v2_16_0: true,
-    framework_version: ciamRouter.CIAM_FRAMEWORK_VERSION || '2.16.0',
+    ciam_v2_19_0: true,
+    framework_version: ciamRouter.CIAM_FRAMEWORK_VERSION || '2.19.0',
     authenticated: Boolean(req.apexAuthenticated),
     timestamp: new Date().toISOString()
   });

@@ -20,6 +20,10 @@
    - Contractor/External accounts support `account_expires_at` enforced on login, OTP, registration, SSO callback, and active session middleware (`ACCOUNT-EXPIRED`), automatically evicting sessions and trusted devices upon expiry.
    - Trusted Device cookies (`apex_trusted_device`, HttpOnly, SHA-256 hashed in `trusted_devices`, clamped 7–14 days) are **disabled by default (`trusted_device_enabled: 'false'`, fail-closed when unset)** and require explicit admin enablement before allowing 2FA bypass after password verification; devices automatically revoke on password change, TOTP disable/reset, account expiry, or deactivation.
    - Account expiry (`account_expires_at`) enforces strict calendar validation (rejecting non-existent dates such as `2027-02-29`), clamps issued session/trusted-device TTLs, tracks `sessions_invalidated_at`, and revokes ALL user sessions across all devices so pre-expiry or unused sessions cannot resurrect after renewal.
+8. **ADR-08: CIAM v2.19.0 Launch-Origin-Aware Logout & Idle Timeout Full Logout**
+   - Sessions persist `launch_origin` (`portal` vs `direct`) in `active_sessions` and `ssoSessions` across `/auth/start?launch=portal`, `/api/auth/sso/login`, and `handleSsoCallback` (`ciam_launch_*` portal direct launches always set `portal`).
+   - Manual logout of an active SSO session routes to Central IAM `/api/v1/oauth/logout` with `return_to_portal=1` (when `launchOrigin === 'portal'`) or `full_logout=1` (when `launchOrigin === 'direct'`).
+   - Idle timeout (`reason=idle_timeout`) on an active SSO session always performs `full_logout=1&reason=idle_timeout` returning to `${appDomain}/?reason=idle_timeout`; `rbac.js` preserves `req.apexExpiredSession` when evicting an expired session so `POST /api/auth/sso/logout` still detects SSO origin, while local/break-glass sessions always remain on APEX (`/` or `/?reason=idle_timeout`).
 
 ## 2. Critical Operational Gotchas
 

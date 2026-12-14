@@ -7,6 +7,9 @@ const fs = require('fs');
 const path = require('path');
 const db = require('../db/postgres');
 const { extractClientIp } = require('./headers');
+const { CIAM_FRAMEWORK_VERSION } = require('./ciam');
+
+const FRAMEWORK_VERSION = CIAM_FRAMEWORK_VERSION || '2.19.0';
 
 const router = express.Router();
 
@@ -90,7 +93,7 @@ async function handleGetBlueprint(req, res) {
     res.json({
       status: 'ok',
       app_code: 'apex',
-      framework_version: '2.16.0',
+      framework_version: FRAMEWORK_VERSION,
       last_updated_at: lastUpdatedAt,
       sections
     });
@@ -113,7 +116,7 @@ async function handleExportBlueprint(req, res) {
 
     const tocLines = sections.map((s, idx) => `${idx + 1}. ${s.title} (\`${s.filename}\`)`);
     const body = [
-      `# APEX System Blueprint (ISO/IEC 27001:2022 & CIAM v2.16.0)`,
+      `# APEX System Blueprint (ISO/IEC 27001:2022 & CIAM v${FRAMEWORK_VERSION})`,
       ``,
       `- **Generated At:** ${new Date().toISOString()}`,
       `- **Last Doc Update:** ${lastUpdatedAt || 'N/A'}`,

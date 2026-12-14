@@ -2,7 +2,7 @@
 
 > **Project:** **APEX** (`https://apex.windowasia.com`)
 > **Repository:** `https://github.com/ITWA-PCL/apex.git`
-> **Updated:** 2026-12-08 16:41 (+07:00)
+> **Updated:** 2026-12-15 01:35 (+07:00)
 > **Status Legend:** `[x]` Completed | `[/]` In Progress | `[ ]` Pending
 
 ---
@@ -46,6 +46,7 @@
 - [x] **T2.12 [Track A]** ยกระดับระบบ External/Local Account Security: เลือกช่องทาง 2FA ได้ทั้ง **TOTP Authenticator** (Zero-Dependency RFC 6238 + Pure-JS QR SVG + AES-256-GCM ใน `app/src/security/totp.js`) และ **Email OTP**, กำหนด **Account Expiry Date** (`account_expires_at` / `ACCOUNT-EXPIRED`), และ **Trusted Device (7–14 วัน)** (`trusted_devices` + HttpOnly Cookie `apex_trusted_device` + Auto-Revocation) พร้อมอัปเดต `Docs/blueprint/*.md` และ Section 14 Verification Suite
 
 - [x] **T2.12 [Track A]** Use synthetic DLP test data without a credential-like literal. Keep the secret scan and both redaction checks enabled.
+- [x] **T2.13 [Track A]** ย้ายกลับมาใช้ `Sec1` เป็น Branch ประจำ (รีเซ็ตสะอาดจาก `origin/main`) พร้อมพอร์ตงาน Login/Logout ตาม **CIAM Spec v2.19.0** (`launchOrigin: portal/direct` เก็บใน `active_sessions`, `return_to_portal=1` / `full_logout=1`, Idle Timeout Full Logout + `req.apexExpiredSession`, Reason-Aware `401`, และ Framework Version `2.19.0` ตรงกันทั้ง `/api/health`, `ciam.js`, `blueprint.js`, และ UI) พร้อมอัปเดต `Docs/blueprint/*.md` และ Section 15 Verification Suite
 
 ---
 
