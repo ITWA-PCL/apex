@@ -170,14 +170,14 @@ function buildOtpAuthUri({ issuer = 'APEX Window Asia', accountName, secretBase3
   const cleanAcc = String(accountName || 'user').trim();
   const cleanSecret = String(secretBase32 || '').trim().toUpperCase().replace(/[^A-Z2-7]/g, '');
   const label = `${encodeURIComponent(cleanIssuer)}:${encodeURIComponent(cleanAcc)}`;
-  const params = new URLSearchParams({
-    secret: cleanSecret,
-    issuer: cleanIssuer,
-    algorithm: 'SHA1',
-    digits: '6',
-    period: '30'
-  });
-  return `otpauth://totp/${label}?${params.toString()}`;
+  const query = [
+    `secret=${encodeURIComponent(cleanSecret)}`,
+    `issuer=${encodeURIComponent(cleanIssuer)}`,
+    'algorithm=SHA1',
+    'digits=6',
+    'period=30'
+  ].join('&');
+  return `otpauth://totp/${label}?${query}`;
 }
 
 // ============================================================================

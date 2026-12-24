@@ -399,6 +399,7 @@ const PUBLIC_API_PATHS = new Set([
   '/api/auth/register-first-time',
   '/api/auth/otp/request',
   '/api/auth/otp/verify',
+  '/api/auth/totp/enroll-first-login',
   '/api/auth/sso/login',
   '/api/auth/sso/callback',
   '/api/auth/sso/logout'
@@ -666,6 +667,8 @@ function sanitizeDocForResponse(collection, doc, user) {
   delete clone.otp_challenge_token_hash;
   delete clone.totp_secret_enc;
   delete clone.totp_pending_secret_enc;
+  delete clone.totp_enroll_verified_at;
+  delete clone.totp_enroll_verified_via;
   delete clone.totp_last_used_step;
 
   const canSeeFinance = Boolean(user?.permissions?.includes('fin'));

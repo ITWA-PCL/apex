@@ -2,7 +2,7 @@
 
 > **Project:** **APEX** (`https://apex.windowasia.com`)
 > **Repository:** `https://github.com/ITWA-PCL/apex.git`
-> **Updated:** 2026-12-15 01:35 (+07:00)
+> **Updated:** 2026-12-24 21:35 (+07:00)
 > **Status Legend:** `[x]` Completed | `[/]` In Progress | `[ ]` Pending
 
 ---
@@ -47,6 +47,7 @@
 
 - [x] **T2.12 [Track A]** Use synthetic DLP test data without a credential-like literal. Keep the secret scan and both redaction checks enabled.
 - [x] **T2.13 [Track A]** ย้ายกลับมาใช้ `Sec1` เป็น Branch ประจำ (รีเซ็ตสะอาดจาก `origin/main`) พร้อมพอร์ตงาน Login/Logout ตาม **CIAM Spec v2.19.0** (`launchOrigin: portal/direct` เก็บใน `active_sessions`, `return_to_portal=1` / `full_logout=1`, Idle Timeout Full Logout + `req.apexExpiredSession`, Reason-Aware `401`, และ Framework Version `2.19.0` ตรงกันทั้ง `/api/health`, `ciam.js`, `blueprint.js`, และ UI) พร้อมอัปเดต `Docs/blueprint/*.md` และ Section 15 Verification Suite
+- [x] **T2.14 [Track A]** เพิ่มระบบ **Forced First-Login Google Authenticator (TOTP) Enrollment** (`require_totp_first_login`, `POST /api/auth/totp/enroll-first-login`, RFC 3986 `%20` `otpauth://` encoding, anti-bypass Email 2FA guard) และอัปเกรดสู่ **CIAM Framework v2.20.0** แบบ Zero-Impact ต่อ Track B (Admin-Only Settings UI/API + ปิดช่องโหว่ `/api/settings/ciam-sso/test*`, `prompt=login&reason=idle_timeout`, OWASP API Top 10 SSRF/Headers `DENY`/`no-store`/2MB cap/Rate Limits, Windows-Aligned Numeric Event IDs ใน `audit-taxonomy.js`, Non-blocking Spoke Log Ingestion ใน `log-shipper.js`, Expandable Audit Log Explorer + Export `CSV/ECS 8.11/CEF`, Framework Version `2.20.0`, Docs-as-Code, และ Sections 16–17 ใน `verify-local.js`)
 
 ---
 

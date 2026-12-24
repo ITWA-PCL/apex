@@ -20,6 +20,8 @@ const filesToCheck = [
   'app/index.js',
   'app/src/db/postgres.js',
   'app/src/security/headers.js',
+  'app/src/security/audit-taxonomy.js',
+  'app/src/security/log-shipper.js',
   'app/src/security/rbac.js',
   'app/src/security/ciam.js',
   'app/src/security/totp.js',
@@ -1094,7 +1096,8 @@ async function runVerification() {
   const regAuditLogs = await db.getAuditLogs(20);
   assert.ok(regAuditLogs.some(l => l.event_code === 'USER-REGISTER' && l.actor_id === 'ext.con1'), 'USER-REGISTER audit log must be recorded');
 
-  // 12c. 2FA Login OTP Challenge, Password-First Guard & Purpose Binding
+  // 12c. 2FA Login OTP Challenge, Password-First Guard & Purpose Binding (Email-OTP-only mode)
+  await db.updateSystemSettings({ require_totp_first_login: 'false' }, 'admin');
   const enableOtpPatch = await invokeCollectionsRoute('PATCH', '/api/v1/db/users/ext.con1', 'admin', {
     otp_enabled: true
   });
@@ -1287,6 +1290,7 @@ async function runVerification() {
   assert.ok(otpLogs.some(l => l.event_code === 'OTP-SEND' && l.actor_id === 'ext.con1'), 'OTP-SEND audit log must be recorded');
   assert.ok(otpLogs.some(l => l.event_code === 'OTP-FAIL' && l.actor_id === 'ext.con1'), 'OTP-FAIL audit log must be recorded');
   assert.ok(otpLogs.some(l => l.event_code === 'OTP-VERIFY' && l.actor_id === 'ext.con1'), 'OTP-VERIFY audit log must be recorded');
+  await db.updateSystemSettings({ require_totp_first_login: 'true' }, 'admin');
 
   // 12d. Telegram & Email Notification Settings & Test Endpoints
   const testTgSimRes = await invokeAdminCiamReq('POST', '/api/settings/notifications/test-telegram', { body: {} });
@@ -1571,22 +1575,22 @@ async function runVerification() {
   });
   assert.strictEqual(fastMonotonicRes.statusCode, 400, 'Monotonic fallback client_elapsed_ms < 350 must be rejected');
 
-  // 13c. Framework Version 2.19.0 Handshake, Group C Local Password Provisioning & Mandatory Audit IP
-  assert.strictEqual(ciamRouter.CIAM_FRAMEWORK_VERSION, '2.19.0');
+  // 13c. Framework Version 2.20.0 Handshake, Group C Local Password Provisioning & Mandatory Audit IP
+  assert.strictEqual(ciamRouter.CIAM_FRAMEWORK_VERSION, '2.20.0');
   const ssoCfgRes = await invokeCiamReq('GET', '/api/auth/sso/config');
   assert.strictEqual(ssoCfgRes.statusCode, 200);
-  assert.strictEqual(ssoCfgRes.body.framework_version, '2.19.0');
-  assert.strictEqual(ssoCfgRes.headers['X-CIAM-Framework-Version'], '2.19.0');
+  assert.strictEqual(ssoCfgRes.body.framework_version, '2.20.0');
+  assert.strictEqual(ssoCfgRes.headers['X-CIAM-Framework-Version'], '2.20.0');
 
   const sessInfoRes = await invokeCiamReq('GET', '/api/auth/session');
   assert.strictEqual(sessInfoRes.statusCode, 200);
-  assert.strictEqual(sessInfoRes.body.framework_version, '2.19.0');
+  assert.strictEqual(sessInfoRes.body.framework_version, '2.20.0');
 
   const dirAliasList = await invokeCiamReq('GET', '/api/directory/accounts', {
     headers: { 'x-management-api-key': 'test_mgmt_key_123', 'x-forwarded-for': '157.173.219.153' }
   });
   assert.strictEqual(dirAliasList.statusCode, 200);
-  assert.strictEqual(dirAliasList.body.framework_version, '2.19.0');
+  assert.strictEqual(dirAliasList.body.framework_version, '2.20.0');
 
   const ciamLocalProvision = await invokeCiamReq('POST', '/api/v1/directory/accounts', {
     headers: { 'x-management-api-key': 'test_mgmt_key_123', 'x-forwarded-for': '157.173.219.153' },
@@ -1703,7 +1707,7 @@ async function runVerification() {
   assert.strictEqual(viewerBpRes.statusCode, 403, 'Non-admin viewer must receive 403 on System Blueprint API');
   const adminBpRes = await invokeBlueprintReq('/api/v1/system/blueprint', { id: 'admin', username: 'admin', role: 'admin', permissions: ['users'] });
   assert.strictEqual(adminBpRes.statusCode, 200, 'Admin must receive 200 on System Blueprint API');
-  assert.strictEqual(adminBpRes.body.framework_version, '2.19.0', 'Blueprint API must report CIAM framework_version 2.19.0');
+  assert.strictEqual(adminBpRes.body.framework_version, '2.20.0', 'Blueprint API must report CIAM framework_version 2.20.0');
   assert.strictEqual(adminBpRes.body.sections.length, 5);
   assert.ok(adminBpRes.body.sections.some(s => s.has_mermaid), 'Blueprint must include Mermaid diagrams');
   const adminBpExport = await invokeBlueprintReq('/api/v1/system/blueprint/export', { id: 'admin', username: 'admin', role: 'admin', permissions: ['users'] });
@@ -2135,6 +2139,7 @@ async function runVerification() {
   // Device 1 & Device 2 both hold active sessions while account_expires_at is active;
   // Account expires (Device 2 makes ZERO requests while expired);
   // Admin renews account_expires_at to future date -> BOTH Device 1 & Device 2 old sessions MUST remain invalid!
+  await db.updateSystemSettings({ require_totp_first_login: 'false' }, 'admin');
   const dev1Login = await invokeCiamReq('POST', '/api/auth/login', {
     headers: { 'x-forwarded-for': '127.0.0.1' },
     body: { username: 'ext.totp01', password: 'TotpPass!2026', client_elapsed_ms: 1000 }
@@ -2271,6 +2276,7 @@ async function runVerification() {
   assert.strictEqual(freshMfaVerify.statusCode, 200);
   const freshSessAfterRenewal = extractCookiesMap(freshMfaVerify.headers).apex_session?.value;
   assert.strictEqual((await probeSessionAuth(freshSessAfterRenewal)).status, 200, 'New session issued after renewal + MFA must work');
+  await db.updateSystemSettings({ require_totp_first_login: 'true' }, 'admin');
 
   console.log(' [OK] External 2FA (TOTP + Email OTP), Account Expiry & Trusted Device (7-14d) verified');
 
@@ -2520,6 +2526,441 @@ async function runVerification() {
         ciam_issuer_url: prevSettingsSnapshot.ciam_issuer_url || 'https://ciam.windowasia.com',
         app_domain: prevSettingsSnapshot.app_domain || 'https://apex.windowasia.com',
         ciam_idle_timeout_minutes: prevSettingsSnapshot.ciam_idle_timeout_minutes || '30'
+      },
+      'admin'
+    );
+  }
+
+  // 16. Forced First-Login Google Authenticator (TOTP) Enrollment & %20 otpauth URI
+  const totpSec16 = require('../app/src/security/totp');
+  const origSettings16 = await db.getSystemSettings();
+  try {
+    // 16a. Default setting must be true + %20 RFC 3986 issuer encoding
+    assert.strictEqual(origSettings16.require_totp_first_login !== 'false', true, 'require_totp_first_login must default to true');
+    const cleanUri16 = totpSec16.buildOtpAuthUri({
+      issuer: 'APEX Window Asia',
+      accountName: 'ext.firsttotp',
+      secretBase32: totpSec16.generateTotpSecret(20)
+    });
+    assert.ok(cleanUri16.includes('issuer=APEX%20Window%20Asia'), 'otpauth URI must encode spaces as %20 in issuer');
+    assert.strictEqual(cleanUri16.includes('issuer=APEX+Window+Asia'), false, 'otpauth URI must not use + for spaces');
+
+    await db.updateSystemSettings({ require_totp_first_login: 'true', login_otp_external: 'false', trusted_device_enabled: 'false' }, 'admin');
+
+    // 16b. SECURITY REGRESSION (PR #17): Existing Email-OTP account MUST NOT bind TOTP or get session with password alone!
+    const firstTotpCreate = await invokeCollectionsRoute('POST', '/api/v1/db/users', 'admin', {
+      name: 'First Login TOTP User',
+      username: 'ext.firsttotp',
+      email: 'firsttotp@contractor.co.th',
+      department: 'External Installers',
+      role: 'contractor',
+      kind: 'external',
+      company: 'First TOTP Co',
+      team: 'T01',
+      projects: ['P2601'],
+      password: 'FirstTotp!2026',
+      otp_enabled: true
+    });
+    assert.strictEqual(firstTotpCreate.statusCode, 201);
+
+    const firstLoginRes = await invokeCiamReq('POST', '/api/auth/login', {
+      headers: { 'x-forwarded-for': '127.0.0.1' },
+      body: {
+        username: 'ext.firsttotp',
+        password: 'FirstTotp!2026',
+        client_elapsed_ms: 1000
+      }
+    });
+    assert.strictEqual(firstLoginRes.statusCode, 200);
+    assert.strictEqual(firstLoginRes.body.status, 'otp_required', 'Existing Email-OTP account must require existing Email OTP first');
+    assert.strictEqual(firstLoginRes.body.method, 'email');
+    assert.strictEqual(firstLoginRes.body.totp_enrollment_after_otp, true, 'Must signal TOTP enrollment only after Email OTP succeeds');
+    assert.strictEqual(Boolean(firstLoginRes.body.totp_enrollment_required), false, 'Password-only login must NOT trigger TOTP QR enrollment');
+    assert.strictEqual(firstLoginRes.body.qr_svg, undefined, 'Password-only login must NOT return QR SVG');
+    assert.strictEqual(firstLoginRes.body.manual_secret, undefined, 'Password-only login must NOT return TOTP secret');
+    assert.strictEqual(firstLoginRes.body.otpauth_uri, undefined, 'Password-only login must NOT return otpauth URI');
+    const pwdOnlyPreAuth = firstLoginRes.body.pre_auth_token;
+    assert.ok(pwdOnlyPreAuth, 'Login challenge must issue pre_auth_token');
+    const firstLoginCookie = String(firstLoginRes.headers['Set-Cookie'] || firstLoginRes.headers['set-cookie'] || '');
+    assert.strictEqual(/apex_session=/i.test(firstLoginCookie), false, 'Password-only login must NOT issue apex_session');
+    assert.ok(/apex_otp_challenge=/.test(firstLoginCookie), 'Login challenge must set HttpOnly apex_otp_challenge cookie');
+
+    // Raw DB state after password alone must NOT have pending TOTP secret or enrollment marker
+    const rawAfterPwdOnly = await db.getDoc('users', 'ext.firsttotp');
+    assert.ok(!rawAfterPwdOnly.totp_pending_secret_enc, 'Password alone must NOT create totp_pending_secret_enc');
+    assert.ok(!rawAfterPwdOnly.totp_enroll_verified_at, 'Password alone must NOT set totp_enroll_verified_at');
+
+    // Calling enroll-first-login with password-only pre_auth_token MUST FAIL with 403 otp_verification_required
+    const directEnrollBlocked = await invokeCiamReq('POST', '/api/auth/totp/enroll-first-login', {
+      headers: { 'x-forwarded-for': '127.0.0.1' },
+      body: { identifier: 'ext.firsttotp', totp_code: '123456', pre_auth_token: pwdOnlyPreAuth }
+    });
+    assert.strictEqual(directEnrollBlocked.statusCode, 403, 'Password-only token must be rejected from TOTP enrollment');
+    assert.strictEqual(directEnrollBlocked.body.error, 'otp_verification_required');
+    assert.strictEqual(/apex_session=/i.test(String(directEnrollBlocked.headers['Set-Cookie'] || directEnrollBlocked.headers['set-cookie'] || '')), false);
+    assert.strictEqual(Boolean((await db.getDoc('users', 'ext.firsttotp')).totp_enabled), false);
+
+    // 16c. Existing Email OTP succeeds -> rotates pre_auth_token -> issues TOTP QR (still NO apex_session!)
+    const resendExistingOtp = await invokeCiamReq('POST', '/api/auth/otp/request', {
+      headers: { 'x-forwarded-for': '127.0.0.1' },
+      body: { identifier: 'ext.firsttotp', purpose: 'login_2fa', pre_auth_token: pwdOnlyPreAuth }
+    });
+    assert.strictEqual(resendExistingOtp.statusCode, 200, 'Existing Email-OTP user must be able to request Email OTP');
+
+    const existingEmailOtp = await notifier.createAndSendOtpChallenge(await db.getDoc('users', 'ext.firsttotp'), 'login_2fa', '127.0.0.1');
+    const verifyExistingOtpRes = await invokeCiamReq('POST', '/api/auth/otp/verify', {
+      headers: { 'x-forwarded-for': '127.0.0.1' },
+      body: {
+        identifier: 'ext.firsttotp',
+        otp_code: existingEmailOtp.otp_code,
+        method: 'email',
+        pre_auth_token: pwdOnlyPreAuth
+      }
+    });
+    assert.strictEqual(verifyExistingOtpRes.statusCode, 200);
+    assert.strictEqual(verifyExistingOtpRes.body.totp_enrollment_required, true, 'Email OTP verification must transition to TOTP enrollment');
+    assert.strictEqual(verifyExistingOtpRes.body.email_otp_verified, true);
+    assert.strictEqual(verifyExistingOtpRes.body.method, 'totp_enroll');
+    assert.ok(verifyExistingOtpRes.body.qr_svg && verifyExistingOtpRes.body.qr_svg.startsWith('<svg '), 'Enrollment response must include QR SVG after Email OTP');
+    assert.ok(verifyExistingOtpRes.body.manual_secret, 'Enrollment response must include manual secret after Email OTP');
+    assert.ok(verifyExistingOtpRes.body.otpauth_uri.includes('issuer=APEX%20Window%20Asia'));
+    const rotatedEnrollPreAuth = verifyExistingOtpRes.body.pre_auth_token;
+    assert.ok(rotatedEnrollPreAuth && rotatedEnrollPreAuth !== pwdOnlyPreAuth, 'Email OTP step must rotate pre_auth_token');
+    const afterEmailOtpCookie = String(verifyExistingOtpRes.headers['Set-Cookie'] || verifyExistingOtpRes.headers['set-cookie'] || '');
+    assert.strictEqual(/apex_session=/i.test(afterEmailOtpCookie), false, 'No apex_session may be issued before TOTP enrollment completes');
+    assert.ok(/apex_otp_challenge=/.test(afterEmailOtpCookie), 'Enrollment must rotate HttpOnly apex_otp_challenge cookie');
+
+    // Sanitized user doc must never leak totp_pending_secret_enc, totp_secret_enc, or totp_enroll_verified_at
+    const sanitizedPending = await invokeCollectionsRoute('GET', '/api/v1/db/users/ext.firsttotp', 'admin');
+    assert.strictEqual(sanitizedPending.body.data.totp_pending_secret_enc, undefined, 'totp_pending_secret_enc must NEVER leak');
+    assert.strictEqual(sanitizedPending.body.data.totp_secret_enc, undefined, 'totp_secret_enc must NEVER leak');
+    assert.strictEqual(sanitizedPending.body.data.totp_enroll_verified_at, undefined, 'totp_enroll_verified_at must NEVER leak');
+
+    // Old password-only pre_auth_token must be rejected after rotation
+    const firstSecret = verifyExistingOtpRes.body.manual_secret.replace(/\s+/g, '');
+    const firstCode = totpSec16.generateTotpCode(firstSecret);
+    const oldTokenEnroll = await invokeCiamReq('POST', '/api/auth/totp/enroll-first-login', {
+      headers: { 'x-forwarded-for': '127.0.0.1' },
+      body: { identifier: 'ext.firsttotp', totp_code: firstCode, pre_auth_token: pwdOnlyPreAuth }
+    });
+    assert.strictEqual(oldTokenEnroll.statusCode, 403, 'Unrotated password-only token must fail after Email OTP rotation');
+
+    // 16d. 2-client isolation, invalid code, valid TOTP activation & subsequent login
+    const noTokenEnroll = await invokeCiamReq('POST', '/api/auth/totp/enroll-first-login', {
+      headers: { 'x-forwarded-for': '203.0.113.77' },
+      body: { identifier: 'ext.firsttotp', totp_code: firstCode }
+    });
+    assert.strictEqual(noTokenEnroll.statusCode, 403);
+    assert.strictEqual(noTokenEnroll.body.error, 'password_verification_required');
+
+    const forgedTokenEnroll = await invokeCiamReq('POST', '/api/auth/totp/enroll-first-login', {
+      headers: { 'x-forwarded-for': '203.0.113.77' },
+      body: { identifier: 'ext.firsttotp', totp_code: firstCode, pre_auth_token: 'forged_token_123456' }
+    });
+    assert.strictEqual(forgedTokenEnroll.statusCode, 403);
+    assert.strictEqual(forgedTokenEnroll.body.error, 'password_verification_required');
+
+    // Invalid TOTP code must return 401 and log OTP-FAIL
+    const badCodeEnroll = await invokeCiamReq('POST', '/api/auth/totp/enroll-first-login', {
+      headers: { 'x-forwarded-for': '127.0.0.1' },
+      body: { identifier: 'ext.firsttotp', totp_code: firstCode === '000000' ? '111111' : '000000', pre_auth_token: rotatedEnrollPreAuth }
+    });
+    assert.strictEqual(badCodeEnroll.statusCode, 401);
+    assert.strictEqual(badCodeEnroll.body.error, 'invalid_otp');
+
+    // Valid TOTP code + rotated pre_auth_token must activate TOTP, clear markers, issue apex_session & log TOTP-ENROLL
+    const okEnroll = await invokeCiamReq('POST', '/api/auth/totp/enroll-first-login', {
+      headers: { 'x-forwarded-for': '127.0.0.1' },
+      body: { identifier: 'ext.firsttotp', totp_code: firstCode, pre_auth_token: rotatedEnrollPreAuth }
+    });
+    assert.strictEqual(okEnroll.statusCode, 200);
+    assert.strictEqual(okEnroll.body.totp_enabled, true);
+    assert.strictEqual(okEnroll.body.preferred_2fa_method, 'totp');
+    const enrollCookies = String(okEnroll.headers['Set-Cookie'] || okEnroll.headers['set-cookie'] || '');
+    assert.ok(/apex_session=[^;]+/.test(enrollCookies), 'Successful TOTP enrollment after Email OTP must issue apex_session cookie');
+    const rawAfterEnroll = await db.getDoc('users', 'ext.firsttotp');
+    assert.strictEqual(rawAfterEnroll.totp_enroll_verified_at, null);
+    assert.strictEqual(rawAfterEnroll.totp_enroll_verified_via, null);
+
+    const enrollLogs = await db.getAuditLogs(30);
+    assert.ok(enrollLogs.some(l => l.event_code === 'OTP-FAIL' && l.actor_id === 'ext.firsttotp'));
+    assert.ok(enrollLogs.some(l => l.event_code === 'TOTP-ENROLL' && l.actor_id === 'ext.firsttotp' && l.details?.stage === 'first_login_forced' && l.details?.verified_via === 'email_otp'));
+
+    // Subsequent login must use normal dual-channel TOTP challenge (NOT forced enrollment)
+    const nextLogin = await invokeCiamReq('POST', '/api/auth/login', {
+      headers: { 'x-forwarded-for': '127.0.0.1' },
+      body: { username: 'ext.firsttotp', password: 'FirstTotp!2026', client_elapsed_ms: 1000 }
+    });
+    assert.strictEqual(nextLogin.statusCode, 200);
+    assert.strictEqual(nextLogin.body.totp_enrollment_required, undefined);
+    assert.strictEqual(nextLogin.body.method, 'totp');
+    assert.deepStrictEqual(nextLogin.body.available_methods, ['totp', 'email']);
+
+    // 16e. New account via Invite/Registration OTP can proceed straight to TOTP enrollment
+    await db.updateSystemSettings({ login_otp_external: 'true', require_totp_first_login: 'true' }, 'admin');
+    const regUserCreate = await invokeCollectionsRoute('POST', '/api/v1/db/users', 'admin', {
+      name: 'Reg First TOTP',
+      username: 'ext.regtotp',
+      email: 'regtotp@contractor.co.th',
+      department: 'External Installers',
+      role: 'contractor',
+      kind: 'external',
+      company: 'Reg TOTP Co',
+      team: 'T01',
+      projects: ['P2601'],
+      use_ad_auth: false,
+      send_invite: false
+    });
+    assert.strictEqual(regUserCreate.statusCode, 201);
+    const regInvite = await invokeAdminCiamReq('POST', '/api/v1/users/ext.regtotp/send-invite');
+    assert.strictEqual(regInvite.statusCode, 200);
+
+    const regThenTotp = await invokeCiamReq('POST', '/api/auth/register-first-time', {
+      headers: { 'x-forwarded-for': '127.0.0.1' },
+      body: {
+        identifier: 'ext.regtotp',
+        token_or_otp: regInvite.body.invite_otp,
+        new_password: 'RegTotpPass!2026',
+        client_elapsed_ms: 1000
+      }
+    });
+    assert.strictEqual(regThenTotp.statusCode, 200);
+    assert.strictEqual(regThenTotp.body.registration_completed, true);
+    assert.strictEqual(regThenTotp.body.totp_enrollment_required, true);
+    const regTotpCookie = String(regThenTotp.headers['Set-Cookie'] || regThenTotp.headers['set-cookie'] || '');
+    assert.strictEqual(/apex_session=/i.test(regTotpCookie), false, 'No apex_session before TOTP enrollment after register-first-time');
+
+    const regSecret = regThenTotp.body.manual_secret.replace(/\s+/g, '');
+    const regEnrollOk = await invokeCiamReq('POST', '/api/auth/totp/enroll-first-login', {
+      headers: { 'x-forwarded-for': '127.0.0.1' },
+      body: {
+        identifier: 'ext.regtotp',
+        totp_code: totpSec16.generateTotpCode(regSecret),
+        pre_auth_token: regThenTotp.body.pre_auth_token
+      }
+    });
+    assert.strictEqual(regEnrollOk.statusCode, 200);
+    assert.strictEqual(regEnrollOk.body.totp_enabled, true);
+    assert.ok(/apex_session=[^;]+/.test(String(regEnrollOk.headers['Set-Cookie'] || regEnrollOk.headers['set-cookie'] || '')));
+
+    const regLogs = await db.getAuditLogs(20);
+    assert.ok(regLogs.some(l => l.event_code === 'TOTP-ENROLL' && l.actor_id === 'ext.regtotp' && l.details?.verified_via === 'registration_invite_otp'));
+
+    console.log(' [OK] Forced First-Login Google Authenticator (Existing Email OTP Gate + Invite Onboarding + %20 URI) verified');
+  } finally {
+    await db.updateSystemSettings(
+      {
+        login_otp_external: origSettings16.login_otp_external || 'false',
+        require_totp_first_login: origSettings16.require_totp_first_login || 'true',
+        trusted_device_enabled: origSettings16.trusted_device_enabled || 'false'
+      },
+      'admin'
+    );
+  }
+
+  // 17. CIAM Framework v2.20.0 & OWASP API Top 10 Baseline Verification
+  const auditTax = require('../app/src/security/audit-taxonomy');
+  const logShipper = require('../app/src/security/log-shipper');
+  const headersMod17 = require('../app/src/security/headers');
+  const origSettings17 = await db.getSystemSettings();
+  try {
+    // 17a. Framework version 2.20.0
+    assert.strictEqual(ciamRouter.CIAM_FRAMEWORK_VERSION, '2.20.0');
+
+    // 17b. Strict Admin-Only Settings Visibility & RBAC (§17.1)
+    async function invokeRouterWithUser(targetRouter, method, reqPath, { user = null, headers = {}, body = null, query = {} } = {}) {
+      return new Promise(resolve => {
+        const resHeaders = {};
+        const req = {
+          method,
+          path: reqPath,
+          url: reqPath,
+          originalUrl: reqPath,
+          headers: { 'x-forwarded-for': '127.0.0.1', ...headers },
+          body: body || {},
+          query,
+          socket: { remoteAddress: '127.0.0.1' },
+          apexAuthenticated: Boolean(user),
+          apexUser: user
+        };
+        const res = {
+          statusCode: 200,
+          headers: resHeaders,
+          setHeader(k, v) { resHeaders[k] = v; },
+          redirect(target) { resolve({ statusCode: 302, headers: resHeaders, body: { redirect: target } }); },
+          status(code) { this.statusCode = code; return this; },
+          json(payload) { resolve({ statusCode: this.statusCode, headers: resHeaders, body: payload }); },
+          send(payload) { resolve({ statusCode: this.statusCode, headers: resHeaders, body: payload }); }
+        };
+        targetRouter.handle(req, res, () => resolve({ statusCode: res.statusCode, headers: resHeaders, body: null }));
+      });
+    }
+
+    const nonAdminUsers = [
+      { id: 'c1', role: 'contractor', permissions: ['view.proj'] },
+      { id: 'f1', role: 'foreman', permissions: ['view.proj', 's4'] },
+      { id: 'v1', role: 'viewer', permissions: ['view.proj'] },
+      { id: 'a1', role: 'auditor', permissions: ['view.proj'] }
+    ];
+    for (const u of nonAdminUsers) {
+      assert.strictEqual((await invokeRouterWithUser(ciamRouter, 'GET', '/api/settings/ciam-sso', { user: u })).statusCode, 403, `${u.role} must be denied GET /api/settings/ciam-sso`);
+      assert.strictEqual((await invokeRouterWithUser(ciamRouter, 'POST', '/api/settings/ciam-sso', { user: u, body: {} })).statusCode, 403, `${u.role} must be denied POST /api/settings/ciam-sso`);
+      assert.strictEqual((await invokeRouterWithUser(ciamRouter, 'POST', '/api/settings/ciam-sso/test', { user: u, body: {} })).statusCode, 403, `${u.role} must be denied POST /api/settings/ciam-sso/test`);
+      assert.strictEqual((await invokeRouterWithUser(ciamRouter, 'POST', '/api/settings/ciam-sso/test-connection', { user: u, body: {} })).statusCode, 403, `${u.role} must be denied POST /api/settings/ciam-sso/test-connection`);
+      assert.strictEqual((await invokeRouterWithUser(copilot.router, 'GET', '/api/settings/ai', { user: u })).statusCode, 403, `${u.role} must be denied GET /api/settings/ai`);
+      assert.strictEqual((await invokeRouterWithUser(copilot.router, 'PUT', '/api/settings/ai', { user: u, body: {} })).statusCode, 403, `${u.role} must be denied PUT /api/settings/ai`);
+      assert.strictEqual((await invokeRouterWithUser(copilot.router, 'POST', '/api/settings/ai/test', { user: u, body: {} })).statusCode, 403, `${u.role} must be denied POST /api/settings/ai/test`);
+    }
+
+    // Auditor gets read-only access to Audit Logs & Blueprint; contractor/viewer get 403
+    const auditorUser = { id: 'aud1', role: 'auditor', permissions: ['view.proj'] };
+    const contractorUser = { id: 'con1', role: 'contractor', permissions: ['view.proj'] };
+    assert.strictEqual((await invokeRouterWithUser(ciamRouter, 'GET', '/api/v1/audit-logs', { user: auditorUser })).statusCode, 200, 'Auditor must read /api/v1/audit-logs');
+    assert.strictEqual((await invokeRouterWithUser(ciamRouter, 'GET', '/api/v1/audit-logs', { user: contractorUser })).statusCode, 403, 'Contractor must be denied /api/v1/audit-logs');
+    assert.strictEqual((await invokeRouterWithUser(blueprintRouter, 'GET', '/api/v1/system/blueprint', { user: auditorUser })).statusCode, 200, 'Auditor must read System Blueprint');
+    assert.strictEqual((await invokeRouterWithUser(blueprintRouter, 'GET', '/api/v1/system/blueprint', { user: contractorUser })).statusCode, 403, 'Contractor must be denied System Blueprint');
+
+    // 17c. v2.17.0 §14.7.2 prompt=login & reason=idle_timeout forwarding
+    await db.updateSystemSettings({ ciam_enabled: 'true', break_glass_enabled: 'false', ciam_issuer_url: 'https://ciam.windowasia.com' }, 'admin');
+    const authStartIdle = await invokeRouterWithUser(ciamRouter, 'GET', '/auth/start', { query: { reason: 'idle_timeout' } });
+    assert.strictEqual(authStartIdle.statusCode, 302);
+    assert.ok(String(authStartIdle.body.redirect).includes('prompt=login') && String(authStartIdle.body.redirect).includes('reason=idle_timeout'), '/auth/start must preserve prompt=login&reason=idle_timeout');
+    const ssoLoginIdle = await invokeRouterWithUser(ciamRouter, 'GET', '/api/auth/sso/login', { query: { prompt: 'login', reason: 'idle_timeout' } });
+    assert.strictEqual(ssoLoginIdle.statusCode, 302);
+    assert.ok(String(ssoLoginIdle.body.redirect).includes('prompt=login') && String(ssoLoginIdle.body.redirect).includes('reason=idle_timeout'), '/api/auth/sso/login must forward prompt=login&reason=idle_timeout');
+
+    // 17d. SSRF Cloud Metadata Guard (OWASP API7)
+    const adminActor17 = { id: 'admin', username: 'admin', role: 'admin', permissions: ['users'] };
+    for (const badUrl of [
+      'http://169.254.169.254/latest/meta-data/',
+      'https://metadata.google.internal/computeMetadata/v1/',
+      'https://user:pass@ciam.windowasia.com'
+    ]) {
+      assert.strictEqual(headersMod17.validateOutboundUrl(badUrl).ok, false, `SSRF URL must be blocked: ${badUrl}`);
+      const ciamTestBad = await invokeRouterWithUser(ciamRouter, 'POST', '/api/settings/ciam-sso/test', { user: adminActor17, body: { ciam_issuer_url: badUrl } });
+      assert.strictEqual(ciamTestBad.statusCode, 400);
+      assert.strictEqual(ciamTestBad.body.error, 'invalid_url');
+      const aiTestBad = await invokeRouterWithUser(copilot.router, 'POST', '/api/settings/ai/test', { user: adminActor17, body: { api_key: 'sk-test-123456', base_url: badUrl } });
+      assert.strictEqual(aiTestBad.statusCode, 400);
+      assert.strictEqual(aiTestBad.body.error, 'invalid_url');
+    }
+
+    // 17e. Security Headers (X-Frame-Options: DENY, Cache-Control: no-store) & 2MB Payload Cap (413)
+    const hdrRes = {};
+    headersMod17.securityHeadersMiddleware(
+      { path: '/api/auth/login', originalUrl: '/api/auth/login' },
+      { setHeader(k, v) { hdrRes[k] = v; } },
+      () => {}
+    );
+    assert.strictEqual(hdrRes['X-Frame-Options'], 'DENY', 'X-Frame-Options must be DENY');
+    assert.ok(String(hdrRes['Cache-Control'] || '').includes('no-store'), 'Auth endpoints must send Cache-Control: no-store');
+
+    const bigBodyRes = await invokeRouterWithUser(ciamRouter, 'POST', '/api/settings/ciam-sso', {
+      user: adminActor17,
+      headers: { 'content-length': String(3 * 1024 * 1024) },
+      body: { note: 'x' }
+    });
+    assert.strictEqual(bigBodyRes.statusCode, 413, 'Track A settings endpoint must enforce 2MB payload cap');
+
+    // 17f. Windows-Aligned Numeric Event ID Taxonomy (§17.2)
+    assert.strictEqual(auditTax.resolveAuditTaxonomy('SSO-01', { auth_method: 'local_credentials' }).event_id, 4624);
+    assert.strictEqual(auditTax.resolveAuditTaxonomy('SSO-01', { auth_method: 'ciam_sso' }).event_id, 4648);
+    assert.strictEqual(auditTax.resolveAuditTaxonomy('SSO-02').event_id, 4625);
+    assert.strictEqual(auditTax.resolveAuditTaxonomy('SSO-03').event_id, 4634);
+    assert.strictEqual(auditTax.resolveAuditTaxonomy('TO-01').event_id, 4647);
+    assert.strictEqual(auditTax.resolveAuditTaxonomy('CFG-01').event_id, 4719);
+    assert.strictEqual(auditTax.resolveAuditTaxonomy('PW_CHANGE').event_id, 4723);
+    assert.strictEqual(auditTax.resolveAuditTaxonomy('TOTP-ENROLL').event_id, 4738);
+    assert.strictEqual(auditTax.resolveAuditTaxonomy('IP_RATE_LIMITED').event_id, 4740);
+    assert.strictEqual(auditTax.resolveAuditTaxonomy('BG-01').event_id, 5601);
+    assert.strictEqual(auditTax.resolveAuditTaxonomy('DATA-DELETE').event_id, 5603);
+
+    // 17g. Non-Blocking Spoke Log Ingestion & Secret Redaction (§17.3)
+    const capturedShips = [];
+    logShipper.setShipFetchImpl(async (url, opts) => {
+      capturedShips.push({ url, opts });
+      return { status: 202 };
+    });
+    const savedTx = await db.insertAuditLog({
+      eventCode: 'SSO-01',
+      actorId: 'admin',
+      actorEmail: 'admin@windowasia.com',
+      actorRole: 'admin',
+      ipAddress: '203.0.113.10',
+      targetResource: '/api/auth/login',
+      details: { auth_method: 'ciam_sso', password: 'plaintext_never_ship', api_key: 'sec_secret_999999' },
+      skipCiamShip: true
+    });
+    assert.strictEqual(savedTx.event_id, 4648);
+    assert.ok(String(savedTx.external_event_id || '').startsWith('apex-tx-'));
+    assert.strictEqual(savedTx.details.password, '***REDACTED***');
+    assert.strictEqual(savedTx.details.api_key, '***REDACTED***');
+
+    const shipRes = await logShipper.shipLogEventToCiam(savedTx, {
+      ciam_enabled: 'true',
+      ciam_log_ingest_enabled: 'true',
+      ciam_issuer_url: 'https://ciam.windowasia.com',
+      ciam_management_api_key: 'm2m_test_key',
+      app_code: 'apex'
+    });
+    assert.strictEqual(shipRes.shipped, true);
+    assert.strictEqual(capturedShips.length, 1);
+    assert.strictEqual(capturedShips[0].url, 'https://ciam.windowasia.com/api/v1/logs/ingest');
+    assert.strictEqual(capturedShips[0].opts.headers['X-Spoke-App-Code'], 'apex');
+    assert.strictEqual(capturedShips[0].opts.headers['X-Management-API-Key'], 'm2m_test_key');
+    assert.strictEqual(capturedShips[0].opts.redirect, 'manual');
+    const shippedBody = JSON.parse(capturedShips[0].opts.body);
+    assert.strictEqual(shippedBody.events[0].event_id, 4648);
+    assert.strictEqual(shippedBody.events[0].details.password, '***REDACTED***');
+
+    // Network throw must NEVER crash or throw
+    logShipper.setShipFetchImpl(async () => { throw new Error('CIAM unreachable simulation'); });
+    const failShipRes = await logShipper.shipLogEventToCiam(savedTx, {
+      ciam_enabled: 'true',
+      ciam_log_ingest_enabled: 'true',
+      ciam_issuer_url: 'https://ciam.windowasia.com',
+      ciam_management_api_key: 'm2m_test_key',
+      app_code: 'apex'
+    });
+    assert.strictEqual(failShipRes.shipped, false);
+    logShipper.setShipFetchImpl(null);
+
+    // 17h. Audit Log Filtering & Export (CSV / ECS 8.11 JSON / CEF)
+    const filteredAuth = await invokeRouterWithUser(ciamRouter, 'GET', '/api/v1/audit-logs', {
+      user: auditorUser,
+      query: { event_id: '4648', category: 'AUTH' }
+    });
+    assert.strictEqual(filteredAuth.statusCode, 200);
+    assert.ok(filteredAuth.body.logs.length >= 1 && filteredAuth.body.logs.every(l => Number(l.event_id) === 4648 && l.category === 'AUTH'));
+
+    const expCsv = await invokeRouterWithUser(ciamRouter, 'GET', '/api/v1/audit-logs/export', { user: auditorUser, query: { format: 'csv' } });
+    assert.strictEqual(expCsv.statusCode, 200);
+    assert.ok(String(expCsv.body).includes('event_id,event_code,category,severity'));
+
+    const expJson = await invokeRouterWithUser(ciamRouter, 'GET', '/api/v1/audit-logs/export', { user: auditorUser, query: { format: 'json' } });
+    assert.strictEqual(expJson.statusCode, 200);
+    assert.strictEqual(expJson.body.ecs_version, '8.11.0');
+    assert.strictEqual(expJson.body.source_app, 'apex');
+
+    const expCef = await invokeRouterWithUser(ciamRouter, 'GET', '/api/v1/audit-logs/export', { user: auditorUser, query: { format: 'cef' } });
+    assert.strictEqual(expCef.statusCode, 200);
+    assert.ok(String(expCef.body).startsWith('CEF:0|WindowAsia|APEX|2.20.0|'));
+
+    // 17i. Frontend static checks (Admin-only settings visibility, prompt=login, expandable explorer)
+    const panelSrc = fs.readFileSync(path.join(rootDir, 'app/public/js/ciam-admin-panel.js'), 'utf8');
+    assert.ok(panelSrc.includes('isStrictAdminUser'), 'UI must guard Settings visibility with isStrictAdminUser');
+    assert.ok(panelSrc.includes('prompt=login'), 'UI must forward prompt=login after idle timeout');
+    assert.ok(panelSrc.includes('apex-audit-detail-row'), 'UI must render expandable audit detail rows');
+    assert.ok(panelSrc.includes('/api/v1/audit-logs/export'), 'UI must expose audit export links');
+
+    console.log(' [OK] CIAM v2.20.0 (Admin-Only Settings, Windows Event IDs, Log Ingestion, SIEM Export & OWASP API Top 10) verified');
+  } finally {
+    logShipper.setShipFetchImpl(null);
+    await db.updateSystemSettings(
+      {
+        ciam_enabled: origSettings17.ciam_enabled || 'false',
+        break_glass_enabled: origSettings17.break_glass_enabled || 'false',
+        ciam_issuer_url: origSettings17.ciam_issuer_url || 'https://ciam.windowasia.com'
       },
       'admin'
     );

@@ -2,7 +2,7 @@
 
 > **System:** APEX (`https://apex.windowasia.com`) — Door & Window Installation Control System
 > **Organization:** Window Asia Public Company Limited
-> **CIAM Compliance:** Enterprise Spoke Integration Spec v2.19.0 (Mode A: Cloud Two-Way)
+> **CIAM Compliance:** Enterprise Spoke Integration Spec v2.20.0 (Mode A: Cloud Two-Way)
 > **Security Standard:** ISO/IEC 27001:2022
 
 ## 1. System Architecture Diagram
@@ -13,6 +13,7 @@ flowchart TD
     CIAMServer["Central IAM (ciam.windowasia.com)"] -->|OIDC Callback & Group C Push| Traefik
     Traefik -->|HTTP :3000| ApexApp["APEX Node.js + Express App"]
     ApexApp -->|OIDC / JWKS / Heartbeat| CIAMServer
+    ApexApp -->|Non-blocking Log Ingest| CIAMServer
     ApexApp -->|Break-Glass Fallback| ADGateway["Internal AD Gateway"]
     ApexApp -->|SQL + JSONB + Sessions| Postgres["PostgreSQL 16 (apex-postgres)"]
     ApexApp -->|Alerts & 2FA OTP| Notifier["Telegram Bot / SMTP STARTTLS / HTTPS Webhook"]
@@ -28,7 +29,7 @@ flowchart TD
 | **Local Dev Fallback** | JSON Store (`app/data/local-store.json`) | Automatic fallback when PostgreSQL is unavailable during local offline tests |
 | **Reverse Proxy** | Traefik (`root_default` network) | TLS termination (`apex.windowasia.com`) forwarding `X-Forwarded-For` / `X-Forwarded-Proto` |
 | **Frontend PWA Shell** | Vanilla JS + HTML5 (`app/public/index.html`, `sw.js`, `js/*.js`) | 10 Core Views, 7 Setup Steps, S1–S8 Matrix, Forms `F-00`–`F-18`, Login Gate & Idle Watcher |
-| **Security & CIAM** | `app/src/security/` (`ciam.js`, `rbac.js`, `headers.js`, `notifier.js`, `copilot.js`, `blueprint.js`) | OIDC/PKCE `S256`, 3-Layer Bot Defense, 90-Day Rotation, Idle Timeout, RBAC (10×37 + `EXT_DENY`), Audit Trail |
+| **Security & CIAM** | `app/src/security/` (`ciam.js`, `rbac.js`, `headers.js`, `audit-taxonomy.js`, `log-shipper.js`, `totp.js`, `notifier.js`, `copilot.js`, `blueprint.js`) | OIDC/PKCE `S256`, 3-Layer Bot Defense, 90-Day Rotation, Idle Timeout, `prompt=login`, Admin-Only Settings, Windows Event IDs + Non-blocking CIAM Log Ingestion, SSRF Guard, RBAC (10×37 + `EXT_DENY`), Audit Trail |
 | **Business & Finance** | `app/src/workflow/` (`collections-api.js`, `finance-engine.js`) | 22-collection CRUD + SSE real-time sync, 8-step claim waterfall, VAT-exempt delivery, `F-17` guard |
 
 ## 3. Ports, Networks & Environment Keys (Zero `.env` Secrets Policy)

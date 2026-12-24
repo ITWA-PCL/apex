@@ -9,7 +9,7 @@ const db = require('../db/postgres');
 const { extractClientIp } = require('./headers');
 const { CIAM_FRAMEWORK_VERSION } = require('./ciam');
 
-const FRAMEWORK_VERSION = CIAM_FRAMEWORK_VERSION || '2.19.0';
+const FRAMEWORK_VERSION = CIAM_FRAMEWORK_VERSION || '2.20.0';
 
 const router = express.Router();
 
@@ -31,9 +31,10 @@ function resolveBlueprintDir() {
 function isBlueprintAdmin(user) {
   if (!user) return false;
   const role = String(user.role || '').toLowerCase();
-  const isStrictRole = ['admin', 'super_admin', 'auditor'].includes(role);
   const hasUsersPerm = Array.isArray(user.permissions) && user.permissions.includes('users');
-  return isStrictRole && hasUsersPerm;
+  if ((role === 'admin' || role === 'super_admin') && hasUsersPerm) return true;
+  if (role === 'auditor') return true;
+  return false;
 }
 
 function loadBlueprintSections() {

@@ -17,12 +17,40 @@ const {
   isPrimaryAdminUser,
   isAccountExpired
 } = require('./rbac');
-const { createAuthRateLimiter } = require('./headers');
+const {
+  createAuthRateLimiter,
+  createEndpointRateLimiter,
+  enforceJsonPayloadCap,
+  validateOutboundUrl
+} = require('./headers');
+const {
+  formatAuditLogsCsv,
+  formatAuditLogsEcsJson,
+  formatAuditLogsCef
+} = require('./audit-taxonomy');
 
 const router = express.Router();
 
-const CIAM_FRAMEWORK_VERSION = '2.19.0';
+const CIAM_FRAMEWORK_VERSION = '2.20.0';
 const CHALLENGE_MAX_AGE_MS = 24 * 3600 * 1000;
+
+const payloadCap2Mb = enforceJsonPayloadCap(2 * 1024 * 1024);
+const testEndpointLimiter = createEndpointRateLimiter({ name: 'settings-test', limit: 15, windowMs: 60000, skipWhitelist: true });
+const auditExportLimiter = createEndpointRateLimiter({ name: 'audit-export', limit: 20, windowMs: 60000, skipWhitelist: true });
+const ssoInitLimiter = createEndpointRateLimiter({ name: 'sso-init', limit: 30, windowMs: 60000, skipWhitelist: true });
+
+router.use(['/api/auth', '/api/v1/auth', '/api/settings'], payloadCap2Mb);
+
+function isStrictSettingsAdmin(user) {
+  if (!user) return false;
+  const role = String(user.role || '').toLowerCase();
+  return (role === 'admin' || role === 'super_admin') && Array.isArray(user.permissions) && user.permissions.includes('users');
+}
+
+function isAuditViewer(user) {
+  if (!user) return false;
+  return isStrictSettingsAdmin(user) || String(user.role || '').toLowerCase() === 'auditor';
+}
 
 function getChallengeSecret() {
   return process.env.APP_MASTER_KEY || 'apex_windowasia_iso27001_master_key_2026';
@@ -603,8 +631,8 @@ router.get('/api/v1/auth/login-challenge', (req, res) => {
 
 router.get('/api/settings/ciam-sso', async (req, res) => {
   try {
-    if (!req.apexUser?.permissions?.includes('users')) {
-      return res.status(403).json({ error: 'forbidden', message: 'เฉพาะผู้ดูแลระบบเท่านั้น' });
+    if (!isStrictSettingsAdmin(req.apexUser)) {
+      return res.status(403).json({ error: 'forbidden', message: 'เฉพาะผู้ดูแลระบบ (Admin / Super Admin) เท่านั้น' });
     }
     const s = await db.getSystemSettings();
     res.json({
@@ -619,6 +647,7 @@ router.get('/api/settings/ciam-sso', async (req, res) => {
       ciam_post_logout_redirect_uri: s.ciam_post_logout_redirect_uri,
       ciam_management_api_key_masked: maskSecret(s.ciam_management_api_key),
       has_management_api_key: Boolean(s.ciam_management_api_key),
+      ciam_log_ingest_enabled: s.ciam_log_ingest_enabled !== 'false',
       ciam_allowed_ips: s.ciam_allowed_ips,
       ciam_portal_url: s.ciam_portal_url || 'https://ciam.windowasia.com/portal',
       ciam_auto_provision_group: s.ciam_auto_provision_group || 'viewer',
@@ -655,6 +684,7 @@ router.get('/api/settings/ciam-sso', async (req, res) => {
       smtp_from: s.smtp_from || 'APEX Security <noreply@windowasia.com>',
       email_webhook_url: s.email_webhook_url || '',
       login_otp_external: s.login_otp_external === 'true',
+      require_totp_first_login: s.require_totp_first_login !== 'false',
       trusted_device_enabled: s.trusted_device_enabled === 'true',
       trusted_device_days: clampTrustDays(s.trusted_device_days, 14),
       database_mode: db.isUsingPostgres() ? 'postgresql' : 'local-fallback'
@@ -666,8 +696,8 @@ router.get('/api/settings/ciam-sso', async (req, res) => {
 
 async function handleUpdateCiamSettings(req, res) {
   try {
-    if (!req.apexUser?.permissions?.includes('users')) {
-      return res.status(403).json({ error: 'forbidden', message: 'เฉพาะผู้ดูแลระบบเท่านั้น' });
+    if (!isStrictSettingsAdmin(req.apexUser)) {
+      return res.status(403).json({ error: 'forbidden', message: 'เฉพาะผู้ดูแลระบบ (Admin / Super Admin) เท่านั้น' });
     }
     const body = req.body || {};
     const updates = {};
@@ -719,6 +749,7 @@ async function handleUpdateCiamSettings(req, res) {
     }
     const boolFields = [
       'ciam_enabled',
+      'ciam_log_ingest_enabled',
       'break_glass_enabled',
       'ai_copilot_enabled',
       'ai_allow_mcp_tools',
@@ -729,10 +760,26 @@ async function handleUpdateCiamSettings(req, res) {
       'telegram_notify_security_alert',
       'email_enabled',
       'login_otp_external',
+      'require_totp_first_login',
       'trusted_device_enabled'
     ];
     for (const bf of boolFields) {
       if (body[bf] !== undefined) updates[bf] = String(Boolean(body[bf]));
+    }
+
+    for (const urlField of ['ciam_issuer_url', 'email_webhook_url', 'ai_provider_url']) {
+      if (updates[urlField]) {
+        const chk = validateOutboundUrl(updates[urlField], { allowHttpLocal: false });
+        if (!chk.ok) {
+          return res.status(400).json({ error: 'invalid_url', field: urlField, message: chk.message });
+        }
+      }
+    }
+    if (updates.break_glass_url) {
+      const bgChk = validateOutboundUrl(updates.break_glass_url, { allowHttpLocal: true });
+      if (!bgChk.ok) {
+        return res.status(400).json({ error: 'invalid_url', field: 'break_glass_url', message: bgChk.message });
+      }
     }
 
     if (body.ciam_client_secret && !String(body.ciam_client_secret).includes('••••')) {
@@ -780,10 +827,10 @@ async function handleUpdateCiamSettings(req, res) {
 router.put('/api/settings/ciam-sso', handleUpdateCiamSettings);
 router.post('/api/settings/ciam-sso', handleUpdateCiamSettings);
 
-router.post('/api/settings/notifications/test-telegram', async (req, res) => {
+router.post('/api/settings/notifications/test-telegram', testEndpointLimiter, async (req, res) => {
   try {
-    if (!req.apexUser?.permissions?.includes('users')) {
-      return res.status(403).json({ error: 'forbidden', message: 'เฉพาะผู้ดูแลระบบเท่านั้น' });
+    if (!isStrictSettingsAdmin(req.apexUser)) {
+      return res.status(403).json({ error: 'forbidden', message: 'เฉพาะผู้ดูแลระบบ (Admin / Super Admin) เท่านั้น' });
     }
     const result = await notifier.sendTelegramNotification({
       text: `<b>[APEX Test] ทดสอบการเชื่อมต่อ Telegram Notification</b>\n• ผู้ทดสอบ: ${req.apexUser.name || req.apexUser.id}\n• เวลา: ${new Date().toLocaleString('th-TH')}`,
@@ -800,10 +847,10 @@ router.post('/api/settings/notifications/test-telegram', async (req, res) => {
   }
 });
 
-router.post('/api/settings/notifications/test-email', async (req, res) => {
+router.post('/api/settings/notifications/test-email', testEndpointLimiter, async (req, res) => {
   try {
-    if (!req.apexUser?.permissions?.includes('users')) {
-      return res.status(403).json({ error: 'forbidden', message: 'เฉพาะผู้ดูแลระบบเท่านั้น' });
+    if (!isStrictSettingsAdmin(req.apexUser)) {
+      return res.status(403).json({ error: 'forbidden', message: 'เฉพาะผู้ดูแลระบบ (Admin / Super Admin) เท่านั้น' });
     }
     const s = await db.getSystemSettings();
     const to = String(req.body?.to || req.apexUser.email || s.smtp_user || '').trim();
@@ -832,15 +879,22 @@ router.post('/api/settings/notifications/test-email', async (req, res) => {
 
 async function handleTestCiamConnection(req, res) {
   try {
+    if (!isStrictSettingsAdmin(req.apexUser)) {
+      return res.status(403).json({ error: 'forbidden', message: 'เฉพาะผู้ดูแลระบบ (Admin / Super Admin) เท่านั้น' });
+    }
     const s = await db.getSystemSettings();
-    const targetIssuer = (req.body?.ciam_issuer_url || s.ciam_issuer_url || 'https://ciam.windowasia.com').replace(/\/+$/, '');
+    const targetIssuer = String(req.body?.ciam_issuer_url || s.ciam_issuer_url || 'https://ciam.windowasia.com').trim().replace(/\/+$/, '');
+    const urlCheck = validateOutboundUrl(targetIssuer, { allowHttpLocal: false });
+    if (!urlCheck.ok) {
+      return res.status(400).json({ error: 'invalid_url', reason: urlCheck.reason, message: urlCheck.message });
+    }
     const discoveryUrl = `${targetIssuer}/.well-known/openid-configuration`;
 
     const startedAt = Date.now();
     const controller = new AbortController();
     const timer = setTimeout(() => controller.abort(), 5000);
     try {
-      const resp = await fetch(discoveryUrl, { signal: controller.signal });
+      const resp = await fetch(discoveryUrl, { signal: controller.signal, redirect: 'manual' });
       clearTimeout(timer);
       const latencyMs = Date.now() - startedAt;
       if (resp.ok) {
@@ -877,8 +931,8 @@ async function handleTestCiamConnection(req, res) {
   }
 }
 
-router.post('/api/settings/ciam-sso/test', handleTestCiamConnection);
-router.post('/api/settings/ciam-sso/test-connection', handleTestCiamConnection);
+router.post('/api/settings/ciam-sso/test', testEndpointLimiter, handleTestCiamConnection);
+router.post('/api/settings/ciam-sso/test-connection', testEndpointLimiter, handleTestCiamConnection);
 
 // ============================================================================
 // GROUP B: OAuth2/OIDC + PKCE (S256) + Local/Admin Login + Break-Glass + Inactive Guard (SSO-04)
@@ -951,6 +1005,7 @@ router.get('/api/auth/sso/config', async (req, res) => {
       ciam_base_url: s.ciam_issuer_url || 'https://ciam.windowasia.com',
       client_id: s.ciam_client_id || 'apex-spoke-client',
       idle_timeout_minutes: Math.max(1, Number(s.ciam_idle_timeout_minutes) || 30),
+      require_totp_first_login: s.require_totp_first_login !== 'false',
       trusted_device_enabled: s.trusted_device_enabled === 'true',
       trusted_device_days: clampTrustDays(s.trusted_device_days, 14),
       login_button_label: 'เข้าสู่ระบบด้วย Window Asia SSO',
@@ -1108,7 +1163,10 @@ router.post('/api/auth/login', authRateLimiter, async (req, res) => {
       if (
         userRecord.otp_password_verified_until ||
         userRecord.otp_challenge_token_hash ||
-        userRecord.otp_purpose === 'login_2fa'
+        userRecord.otp_purpose === 'login_2fa' ||
+        userRecord.totp_pending_secret_enc ||
+        userRecord.totp_enroll_verified_at ||
+        userRecord.totp_enroll_verified_via
       ) {
         await db.updateDoc(
           'users',
@@ -1120,7 +1178,10 @@ router.post('/api/auth/login', authRateLimiter, async (req, res) => {
             otp_code_hash: null,
             otp_expires_at: null,
             otp_attempts: 0,
-            otp_purpose: null
+            otp_purpose: null,
+            totp_pending_secret_enc: null,
+            totp_enroll_verified_at: null,
+            totp_enroll_verified_via: null
           },
           userRecord.id
         );
@@ -1166,6 +1227,9 @@ router.post('/api/auth/login', authRateLimiter, async (req, res) => {
     }
 
     if (requires2fa && !trustedDeviceMatched) {
+      // SECURITY FIX (PR #17): Never issue a TOTP enrollment QR code after password alone.
+      // Existing accounts protected by Email OTP MUST verify their existing Email OTP first;
+      // /api/auth/otp/verify will transition to TOTP enrollment after the Email OTP succeeds.
       const nowIso = new Date().toISOString();
       const pwdVerifiedUntil = new Date(Date.now() + 10 * 60 * 1000).toISOString();
       const preAuthToken = crypto.randomBytes(32).toString('hex');
@@ -1176,7 +1240,10 @@ router.post('/api/auth/login', authRateLimiter, async (req, res) => {
           otp_password_verified_at: nowIso,
           otp_password_verified_until: pwdVerifiedUntil,
           otp_challenge_token_hash: db.hashPassword(preAuthToken),
-          otp_attempts: 0
+          otp_attempts: 0,
+          totp_pending_secret_enc: null,
+          totp_enroll_verified_at: null,
+          totp_enroll_verified_via: null
         },
         userRecord.id
       );
@@ -1184,6 +1251,8 @@ router.post('/api/auth/login', authRateLimiter, async (req, res) => {
       const availableMethods = hasTotpEnrolled ? ['totp', 'email'] : ['email'];
       const activeMethod =
         hasTotpEnrolled && userRecord.preferred_2fa_method !== 'email' ? 'totp' : 'email';
+      const totpEnrollmentAfterOtp =
+        !hasTotpEnrolled && s.require_totp_first_login !== 'false';
 
       let challenge = null;
       if (activeMethod === 'email') {
@@ -1200,6 +1269,7 @@ router.post('/api/auth/login', authRateLimiter, async (req, res) => {
       return res.json({
         status: 'otp_required',
         otp_required: true,
+        totp_enrollment_after_otp: totpEnrollmentAfterOtp,
         method: activeMethod,
         available_methods: availableMethods,
         totp_enabled: hasTotpEnrolled,
@@ -1215,7 +1285,9 @@ router.post('/api/auth/login', authRateLimiter, async (req, res) => {
         message:
           activeMethod === 'totp'
             ? 'กรุณากรอกรหัส 6 หลักจากแอป Authenticator (หรือสลับไปใช้ Email OTP)'
-            : 'กรุณากรอกรหัส OTP 6 หลักที่ส่งไปยังอีเมล/Telegram ของคุณ'
+            : totpEnrollmentAfterOtp
+              ? 'กรุณายืนยันรหัส Email OTP เดิมก่อน (หลังผ่านแล้วระบบจะแสดง QR Code เพื่อผูก Google Authenticator)'
+              : 'กรุณากรอกรหัส OTP 6 หลักที่ส่งไปยังอีเมล/Telegram ของคุณ'
       });
     }
 
@@ -1571,11 +1643,22 @@ router.post('/api/auth/register-first-time', authRateLimiter, async (req, res) =
       userRecord.id
     );
 
-    await issueUserSession(req, res, updatedUser, {
-      authMethod: 'first_time_register',
-      mustChangePassword: false,
-      settings: s
-    });
+    const regIsExternal = isExternalAccount(updatedUser);
+    const regHasTotpEnrolled = Boolean(updatedUser.totp_enabled && updatedUser.totp_secret_enc);
+    const regRequires2fa =
+      updatedUser.otp_enabled === true ||
+      regHasTotpEnrolled ||
+      (regIsExternal && s.login_otp_external === 'true');
+    const requireForcedTotpEnroll =
+      regRequires2fa && !regHasTotpEnrolled && s.require_totp_first_login !== 'false';
+
+    if (!requireForcedTotpEnroll) {
+      await issueUserSession(req, res, updatedUser, {
+        authMethod: 'first_time_register',
+        mustChangePassword: false,
+        settings: s
+      });
+    }
 
     await db.insertAuditLog({
       eventCode: 'USER-REGISTER',
@@ -1587,7 +1670,8 @@ router.post('/api/auth/register-first-time', authRateLimiter, async (req, res) =
       details: {
         username: usernameForCheck,
         kind: userRecord.kind || 'external',
-        method: matchesInvite ? 'invite_token_or_otp' : 'self_service_otp'
+        method: matchesInvite ? 'invite_token_or_otp' : 'self_service_otp',
+        totp_enrollment_required: requireForcedTotpEnroll
       }
     });
 
@@ -1612,6 +1696,16 @@ router.post('/api/auth/register-first-time', authRateLimiter, async (req, res) =
         ipAddress: clientIp,
         targetResource: `users/${userRecord.id}`
       }).catch(() => {});
+    }
+
+    if (requireForcedTotpEnroll) {
+      const enrollPayload = await issueFirstLoginTotpEnrollment(req, res, updatedUser, s, {
+        verifiedVia: 'registration_invite_otp'
+      });
+      return res.json({
+        ...enrollPayload,
+        registration_completed: true
+      });
     }
 
     res.json({
@@ -1802,6 +1896,36 @@ router.post('/api/auth/otp/verify', authRateLimiter, async (req, res) => {
       }
     }
 
+    // SECURITY FIX (PR #17): After existing Email OTP succeeds, require TOTP enrollment
+    // before issuing a session when require_totp_first_login is enabled and TOTP is unenrolled.
+    const requireEnrollAfterEmailOtp =
+      verifyMethod === 'email' &&
+      !isAdManagedAccount(userRecord) &&
+      !hasTotpEnrolled &&
+      s.require_totp_first_login !== 'false';
+    if (requireEnrollAfterEmailOtp) {
+      await db.insertAuditLog({
+        eventCode: 'OTP-VERIFY',
+        actorId: userRecord.id,
+        actorEmail: userRecord.email || cleanId,
+        actorRole: userRecord.role,
+        ipAddress: clientIp,
+        targetResource: '/api/auth/otp/verify',
+        details: {
+          username: userRecord.username || userRecord.id,
+          method: 'email',
+          stage: 'pre_totp_enrollment_verified'
+        }
+      });
+      const enrollPayload = await issueFirstLoginTotpEnrollment(req, res, userRecord, s, {
+        verifiedVia: 'email_otp'
+      });
+      return res.json({
+        ...enrollPayload,
+        email_otp_verified: true
+      });
+    }
+
     const clearedUser = await db.updateDoc(
       'users',
       userRecord.id,
@@ -1889,6 +2013,279 @@ router.post('/api/auth/otp/verify', authRateLimiter, async (req, res) => {
 // ============================================================================
 // Self-Service 2FA (TOTP Authenticator + Email OTP) & Trusted Device (7-14d)
 // ============================================================================
+
+async function issueFirstLoginTotpEnrollment(
+  req,
+  res,
+  userRecord,
+  settings,
+  { verifiedVia = 'email_otp' } = {}
+) {
+  const nowIso = new Date().toISOString();
+  const pwdVerifiedUntil = new Date(Date.now() + 10 * 60 * 1000).toISOString();
+  const preAuthToken = crypto.randomBytes(32).toString('hex');
+  const secret = totp.generateTotpSecret(20);
+  const accountName = userRecord.username || userRecord.uid || userRecord.email || userRecord.id;
+  const issuer = 'APEX Window Asia';
+  const otpauthUri = totp.buildOtpAuthUri({ issuer, accountName, secretBase32: secret });
+  const qrSvg = totp.generateQrSvg(otpauthUri, { size: 220, margin: 4 });
+
+  await db.updateDoc(
+    'users',
+    userRecord.id,
+    {
+      totp_pending_secret_enc: totp.encryptTotpSecret(secret),
+      totp_enroll_verified_at: nowIso,
+      totp_enroll_verified_via: verifiedVia,
+      otp_password_verified_at: nowIso,
+      otp_password_verified_until: pwdVerifiedUntil,
+      otp_challenge_token_hash: db.hashPassword(preAuthToken),
+      otp_attempts: 0,
+      otp_code_hash: null,
+      otp_expires_at: null,
+      otp_purpose: null
+    },
+    userRecord.id
+  );
+
+  const defaultTrustDays = clampTrustDays(settings?.trusted_device_days, 14);
+  res.setHeader('Set-Cookie', buildOtpChallengeCookie(req, preAuthToken, 600));
+  return {
+    status: 'totp_enrollment_required',
+    otp_required: true,
+    totp_enrollment_required: true,
+    method: 'totp_enroll',
+    available_methods: ['totp_enroll'],
+    totp_enabled: false,
+    preferred_2fa_method: 'totp',
+    pre_auth_token: preAuthToken,
+    identifier: userRecord.username || userRecord.id,
+    issuer,
+    account_name: accountName,
+    manual_secret: totp.formatManualSecret(secret),
+    otpauth_uri: otpauthUri,
+    qr_svg: qrSvg,
+    expires_at: pwdVerifiedUntil,
+    trusted_device_enabled: settings?.trusted_device_enabled === 'true',
+    trusted_device_default_days: defaultTrustDays,
+    trusted_device_min_days: 7,
+    trusted_device_max_days: 14,
+    message: 'กรุณาสแกน QR Code ด้วย Google Authenticator และกรอกรหัส 6 หลักเพื่อผูก 2FA ก่อนเข้าใช้งานครั้งแรก'
+  };
+}
+
+/**
+ * Forced First-Login Google Authenticator (TOTP) Enrollment (Pre-Auth, bound to pre_auth_token)
+ */
+router.post('/api/auth/totp/enroll-first-login', authRateLimiter, async (req, res) => {
+  try {
+    const passedGuards = await checkBotDefenseGuards(req, res, {
+      targetResource: '/api/auth/totp/enroll-first-login',
+      checkTiming: false
+    });
+    if (!passedGuards) return;
+
+    const { identifier, totp_code, otp_code, remember_device, trust_days } = req.body || {};
+    const cleanId = String(identifier || '').trim();
+    const code = String(totp_code || otp_code || '').trim();
+    const clientIp = getClientIp(req);
+
+    if (!cleanId || !code) {
+      return res.status(400).json({
+        error: 'missing_totp',
+        message: 'กรุณาระบุ Username และรหัส 6 หลักจากแอป Google Authenticator'
+      });
+    }
+
+    const s = await db.getSystemSettings();
+    const users = await db.getCollection('users');
+    const userRecord = findUserFlexible(users, cleanId);
+    if (!userRecord) {
+      return res.status(401).json({ error: 'invalid_otp', message: 'ข้อมูลไม่ถูกต้อง' });
+    }
+    if (userRecord.active === false) {
+      await db.insertAuditLog({
+        eventCode: 'SSO-04',
+        actorId: userRecord.id,
+        actorEmail: userRecord.email || cleanId,
+        actorRole: userRecord.role,
+        ipAddress: clientIp,
+        targetResource: '/api/auth/totp/enroll-first-login',
+        details: { reason: 'inactive_account_blocked' }
+      });
+      return res.status(403).json({ error: 'account_inactive', message: 'บัญชีนี้ถูกระงับการใช้งาน (SSO-04)' });
+    }
+    if (await rejectIfAccountExpired(userRecord, req, res, '/api/auth/totp/enroll-first-login')) {
+      return;
+    }
+    if (isAdManagedAccount(userRecord)) {
+      return res.status(403).json({
+        error: 'ad_sso_required',
+        message: 'บัญชีพนักงาน AD ใช้การยืนยันตัวตนผ่าน Central IAM SSO ไม่สามารถผูก Local TOTP ได้'
+      });
+    }
+
+    const suppliedPreAuthToken = getPreAuthChallengeToken(req);
+    const pwdVerifiedOk =
+      Boolean(userRecord.password_hash) &&
+      Boolean(userRecord.otp_challenge_token_hash) &&
+      Boolean(suppliedPreAuthToken) &&
+      userRecord.otp_password_verified_until &&
+      new Date(userRecord.otp_password_verified_until).getTime() > Date.now() &&
+      db.verifyPassword(suppliedPreAuthToken, userRecord.otp_challenge_token_hash);
+    if (!pwdVerifiedOk) {
+      await db.insertAuditLog({
+        eventCode: 'OTP-FAIL',
+        actorId: userRecord.id,
+        actorEmail: userRecord.email || cleanId,
+        actorRole: userRecord.role,
+        ipAddress: clientIp,
+        targetResource: '/api/auth/totp/enroll-first-login',
+        details: { reason: 'password_not_verified_or_challenge_token_mismatch' }
+      });
+      return res.status(403).json({
+        error: 'password_verification_required',
+        message: 'กรุณายืนยันรหัสผ่านที่หน้าเข้าสู่ระบบจากอุปกรณ์เดียวกันให้ผ่านก่อนผูก Google Authenticator'
+      });
+    }
+
+    const attempts = Number(userRecord.otp_attempts || 0);
+    if (attempts >= 5) {
+      return res.status(429).json({
+        error: 'otp_max_attempts',
+        message: 'กรอกรหัส Authenticator ผิดเกิน 5 ครั้ง กรุณากลับไปเข้าสู่ระบบใหม่'
+      });
+    }
+
+    if (!userRecord.totp_enroll_verified_at || !userRecord.totp_pending_secret_enc) {
+      await db.insertAuditLog({
+        eventCode: 'OTP-FAIL',
+        actorId: userRecord.id,
+        actorEmail: userRecord.email || cleanId,
+        actorRole: userRecord.role,
+        ipAddress: clientIp,
+        targetResource: '/api/auth/totp/enroll-first-login',
+        details: { reason: 'existing_otp_verification_required_before_totp_enroll' }
+      });
+      return res.status(403).json({
+        error: 'otp_verification_required',
+        message: 'กรุณายืนยันรหัส Email OTP เดิมให้ผ่านก่อนผูกแอป Google Authenticator'
+      });
+    }
+
+    const plainSecret = totp.decryptTotpSecret(userRecord.totp_pending_secret_enc);
+    const check = totp.verifyTotpCode(plainSecret, code);
+    if (!check.ok) {
+      await db.updateDoc('users', userRecord.id, { otp_attempts: attempts + 1 }, userRecord.id);
+      await db.insertAuditLog({
+        eventCode: 'OTP-FAIL',
+        actorId: userRecord.id,
+        actorEmail: userRecord.email || cleanId,
+        actorRole: userRecord.role,
+        ipAddress: clientIp,
+        targetResource: '/api/auth/totp/enroll-first-login',
+        details: {
+          method: 'totp_first_enroll',
+          reason: check.reason,
+          attempts: attempts + 1
+        }
+      });
+      return res.status(401).json({
+        error: 'invalid_otp',
+        message: 'รหัส 6 หลักจากแอป Google Authenticator ไม่ถูกต้อง กรุณาตรวจสอบเวลาบนมือถือแล้วลองใหม่'
+      });
+    }
+
+    const nowIso = new Date().toISOString();
+    const updatedUser = await db.updateDoc(
+      'users',
+      userRecord.id,
+      {
+        totp_secret_enc: userRecord.totp_pending_secret_enc,
+        totp_pending_secret_enc: null,
+        totp_enroll_verified_at: null,
+        totp_enroll_verified_via: null,
+        totp_enabled: true,
+        otp_enabled: true,
+        preferred_2fa_method: 'totp',
+        totp_enrolled_at: nowIso,
+        totp_last_used_step: check.matchedStep,
+        otp_code_hash: null,
+        otp_expires_at: null,
+        otp_attempts: 0,
+        otp_purpose: null,
+        otp_password_verified_at: null,
+        otp_password_verified_until: null,
+        otp_challenge_token_hash: null
+      },
+      userRecord.id
+    );
+
+    const expiry = checkPasswordExpiry90Days(updatedUser.password_changed_at, updatedUser.createdAt);
+    const passwordExpired = expiry.expired;
+    const daysLeft = expiry.daysLeft;
+    const mustChangePassword = Boolean(updatedUser.must_change_password) || expiry.expired;
+
+    const extraCookies = [clearOtpChallengeCookie(req)];
+    let trustedInfo = null;
+    if (remember_device === true && s.trusted_device_enabled === 'true') {
+      const resolvedDays = clampTrustDays(trust_days, Number(s.trusted_device_days) || 14);
+      trustedInfo = await createTrustedDeviceForUser(req, updatedUser, resolvedDays, clientIp);
+      extraCookies.push(trustedInfo.cookieHeader);
+    }
+
+    await issueUserSession(req, res, updatedUser, {
+      authMethod: 'local_totp_first_enroll',
+      mustChangePassword,
+      settings: s,
+      extraCookies
+    });
+
+    await db.insertAuditLog({
+      eventCode: 'TOTP-ENROLL',
+      actorId: updatedUser.id,
+      actorEmail: updatedUser.email || cleanId,
+      actorRole: updatedUser.role,
+      ipAddress: clientIp,
+      targetResource: `users/${updatedUser.id}`,
+      details: {
+        username: updatedUser.username || updatedUser.id,
+        stage: 'first_login_forced',
+        verified_via: userRecord.totp_enroll_verified_via || 'unknown',
+        preferred_2fa_method: 'totp',
+        trusted_device_issued: Boolean(trustedInfo),
+        ...(trustedInfo ? { trust_days: trustedInfo.trustDays, device_id: trustedInfo.deviceId } : {})
+      }
+    });
+
+    if (s.telegram_enabled === 'true' && s.telegram_notify_login === 'true') {
+      await notifier.sendTelegramNotification({
+        text: `<b>[APEX Login 2FA TOTP Enrolled]</b> ผูก Google Authenticator ครั้งแรกและเข้าสู่ระบบสำเร็จ\n• ผู้ใช้: <b>${updatedUser.name}</b> (<code>${updatedUser.username || updatedUser.id}</code>)\n• IP: <code>${clientIp}</code>`,
+        eventType: 'login_totp_first_enroll',
+        actor: updatedUser,
+        ipAddress: clientIp,
+        targetResource: '/api/auth/totp/enroll-first-login'
+      }).catch(() => {});
+    }
+
+    res.json({
+      status: 'ok',
+      totp_enabled: true,
+      preferred_2fa_method: 'totp',
+      totp_enrolled_at: nowIso,
+      message: `ผูก Google Authenticator สำเร็จ และเข้าสู่ระบบในชื่อ ${updatedUser.name}`,
+      must_change_password: mustChangePassword,
+      password_expired: passwordExpired,
+      password_days_left: daysLeft,
+      trusted_device_issued: Boolean(trustedInfo),
+      trusted_device_expires_at: trustedInfo ? trustedInfo.expiresAt : null,
+      trusted_device_days: trustedInfo ? trustedInfo.trustDays : null,
+      user: buildAuthUserProfile(updatedUser, false)
+    });
+  } catch (err) {
+    res.status(500).json({ error: 'totp_enroll_first_login_error', message: err.message });
+  }
+});
 
 async function resolveAuthenticatedLocalUser(req, res) {
   if (!req.apexAuthenticated || !req.apexUser) {
@@ -2438,7 +2835,7 @@ async function clearApexSessionCookie(req, res) {
   return existingSession;
 }
 
-router.get('/auth/start', async (req, res) => {
+router.get('/auth/start', ssoInitLimiter, async (req, res) => {
   await clearApexSessionCookie(req, res);
   if (req.query?.code && req.query?.state) {
     const qs = new URLSearchParams(req.query).toString();
@@ -2446,14 +2843,24 @@ router.get('/auth/start', async (req, res) => {
   }
   const s = await db.getSystemSettings();
   const isPortalLaunch = String(req.query?.launch || '').trim().toLowerCase() === 'portal';
-  const launchQs = isPortalLaunch ? '?launch=portal' : '';
-  if (s.ciam_enabled === 'true') {
-    return res.redirect(`/api/auth/sso/login${launchQs}`);
+  const fwdParams = new URLSearchParams();
+  if (isPortalLaunch) fwdParams.set('launch', 'portal');
+  const reason = String(req.query?.reason || '').trim().toLowerCase();
+  const prompt = String(req.query?.prompt || '').trim().toLowerCase();
+  if (prompt === 'login' || reason === 'idle_timeout') {
+    fwdParams.set('prompt', 'login');
   }
-  return res.redirect('/');
+  if (reason === 'idle_timeout') {
+    fwdParams.set('reason', 'idle_timeout');
+  }
+  const fwdQs = fwdParams.toString() ? `?${fwdParams.toString()}` : '';
+  if (s.ciam_enabled === 'true') {
+    return res.redirect(`/api/auth/sso/login${fwdQs}`);
+  }
+  return res.redirect(reason === 'idle_timeout' ? '/?reason=idle_timeout' : '/');
 });
 
-router.get('/api/auth/sso/login', async (req, res) => {
+router.get('/api/auth/sso/login', ssoInitLimiter, async (req, res) => {
   try {
     await clearApexSessionCookie(req, res);
     const s = await db.getSystemSettings();
@@ -2484,6 +2891,15 @@ router.get('/api/auth/sso/login', async (req, res) => {
       code_challenge: codeChallenge,
       code_challenge_method: 'S256'
     });
+
+    const reason = String(req.query?.reason || '').trim().toLowerCase();
+    const prompt = String(req.query?.prompt || '').trim().toLowerCase();
+    if (prompt === 'login' || reason === 'idle_timeout') {
+      params.set('prompt', 'login');
+    }
+    if (reason === 'idle_timeout') {
+      params.set('reason', 'idle_timeout');
+    }
 
     res.redirect(`${baseIssuer}/oauth/authorize?${params.toString()}`);
   } catch (err) {
@@ -2915,8 +3331,8 @@ router.get('/api/auth/sso/logout', handleSsoLogout);
 
 async function handleToggleBreakGlass(req, res) {
   try {
-    if (!req.apexUser?.permissions?.includes('users')) {
-      return res.status(403).json({ error: 'forbidden', message: 'เฉพาะผู้ดูแลระบบเท่านั้น' });
+    if (!isStrictSettingsAdmin(req.apexUser)) {
+      return res.status(403).json({ error: 'forbidden', message: 'เฉพาะผู้ดูแลระบบ (Admin / Super Admin) เท่านั้น' });
     }
     const rawFlag = req.body?.break_glass_active !== undefined ? req.body.break_glass_active : req.body?.enabled;
     const enable = Boolean(rawFlag);
@@ -3296,8 +3712,8 @@ router.patch('/api/v1/directory/accounts/:username/status', verifyCiamManagement
 
 router.post('/api/settings/ciam-sso/sync-now', async (req, res) => {
   try {
-    if (!req.apexUser?.permissions?.includes('users')) {
-      return res.status(403).json({ error: 'forbidden' });
+    if (!isStrictSettingsAdmin(req.apexUser)) {
+      return res.status(403).json({ error: 'forbidden', message: 'เฉพาะผู้ดูแลระบบ (Admin / Super Admin) เท่านั้น' });
     }
     const nowIso = new Date().toISOString();
     const s = await db.getSystemSettings();
@@ -3485,17 +3901,81 @@ router.post('/api/settings/ciam-sso/sync-now', async (req, res) => {
   }
 });
 
-router.get('/api/v1/audit/logs', async (req, res) => {
+function buildAuditFilterOptions(query = {}) {
+  return {
+    limit: query.limit || 100,
+    event_id: query.event_id,
+    category: query.category,
+    severity: query.severity,
+    status: query.status,
+    search: query.search,
+    date_from: query.date_from,
+    date_to: query.date_to
+  };
+}
+
+async function handleGetAuditLogs(req, res) {
   try {
-    if (!req.apexUser?.permissions?.includes('users')) {
-      return res.status(403).json({ error: 'forbidden' });
+    if (!isAuditViewer(req.apexUser)) {
+      return res.status(403).json({ error: 'forbidden', message: 'เฉพาะผู้ดูแลระบบหรือผู้ตรวจสอบ (Auditor) เท่านั้น' });
     }
-    const logs = await db.getAuditLogs(req.query.limit || 100);
-    res.json({ status: 'ok', logs });
+    const logs = await db.getAuditLogs(buildAuditFilterOptions(req.query));
+    res.json({
+      status: 'ok',
+      source_app: 'apex',
+      framework_version: CIAM_FRAMEWORK_VERSION,
+      count: logs.length,
+      logs
+    });
   } catch (err) {
     res.status(500).json({ error: 'audit_log_error', message: err.message });
   }
-});
+}
+
+async function handleExportAuditLogs(req, res) {
+  try {
+    if (!isAuditViewer(req.apexUser)) {
+      return res.status(403).json({ error: 'forbidden', message: 'เฉพาะผู้ดูแลระบบหรือผู้ตรวจสอบ (Auditor) เท่านั้น' });
+    }
+    const format = String(req.query?.format || 'json').trim().toLowerCase();
+    if (!['csv', 'json', 'cef'].includes(format)) {
+      return res.status(400).json({ error: 'invalid_format', message: 'รองรับเฉพาะ format=csv, json หรือ cef' });
+    }
+    const logs = await db.getAuditLogs({ ...buildAuditFilterOptions(req.query), limit: req.query?.limit || 500 });
+    const stamp = new Date().toISOString().slice(0, 10).replace(/-/g, '');
+    await db.insertAuditLog({
+      eventCode: 'AUDIT-EXPORT',
+      eventId: 5602,
+      actorId: req.apexUser.id,
+      actorEmail: req.apexUser.email || '',
+      actorRole: req.apexUser.role || '',
+      ipAddress: getClientIp(req),
+      targetResource: 'transaction_logs',
+      details: { format, count: logs.length }
+    });
+
+    if (format === 'csv') {
+      res.setHeader('Content-Type', 'text/csv; charset=utf-8');
+      res.setHeader('Content-Disposition', `attachment; filename="apex-audit-logs-${stamp}.csv"`);
+      return res.send(formatAuditLogsCsv(logs));
+    }
+    if (format === 'cef') {
+      res.setHeader('Content-Type', 'text/plain; charset=utf-8');
+      res.setHeader('Content-Disposition', `attachment; filename="apex-audit-logs-${stamp}.cef"`);
+      return res.send(formatAuditLogsCef(logs, { frameworkVersion: CIAM_FRAMEWORK_VERSION }));
+    }
+    res.setHeader('Content-Type', 'application/json; charset=utf-8');
+    res.setHeader('Content-Disposition', `attachment; filename="apex-audit-logs-${stamp}.ecs.json"`);
+    return res.json(formatAuditLogsEcsJson(logs, { appCode: 'apex', frameworkVersion: CIAM_FRAMEWORK_VERSION }));
+  } catch (err) {
+    res.status(500).json({ error: 'audit_export_error', message: err.message });
+  }
+}
+
+router.get('/api/v1/audit/logs', handleGetAuditLogs);
+router.get('/api/v1/audit-logs', handleGetAuditLogs);
+router.get('/api/v1/audit-logs/export', auditExportLimiter, handleExportAuditLogs);
+router.get('/api/v1/audit/logs/export', auditExportLimiter, handleExportAuditLogs);
 
 router.CIAM_FRAMEWORK_VERSION = CIAM_FRAMEWORK_VERSION;
 router.createLoginChallenge = createLoginChallenge;
