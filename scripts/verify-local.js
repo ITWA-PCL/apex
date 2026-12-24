@@ -2547,7 +2547,7 @@ async function runVerification() {
 
     await db.updateSystemSettings({ require_totp_first_login: 'true', login_otp_external: 'false', trusted_device_enabled: 'false' }, 'admin');
 
-    // 16b. Create external contractor requiring 2FA without TOTP enrolled yet
+    // 16b. SECURITY REGRESSION (PR #17): Existing Email-OTP account MUST NOT bind TOTP or get session with password alone!
     const firstTotpCreate = await invokeCollectionsRoute('POST', '/api/v1/db/users', 'admin', {
       name: 'First Login TOTP User',
       username: 'ext.firsttotp',
@@ -2563,7 +2563,6 @@ async function runVerification() {
     });
     assert.strictEqual(firstTotpCreate.statusCode, 201);
 
-    // Login must return totp_enrollment_required with QR SVG, secret, pre_auth_token & NO apex_session
     const firstLoginRes = await invokeCiamReq('POST', '/api/auth/login', {
       headers: { 'x-forwarded-for': '127.0.0.1' },
       body: {
@@ -2573,41 +2572,80 @@ async function runVerification() {
       }
     });
     assert.strictEqual(firstLoginRes.statusCode, 200);
-    assert.strictEqual(firstLoginRes.body.totp_enrollment_required, true, 'Login must force TOTP enrollment when unenrolled');
-    assert.strictEqual(firstLoginRes.body.method, 'totp_enroll');
-    assert.ok(firstLoginRes.body.qr_svg && firstLoginRes.body.qr_svg.startsWith('<svg '), 'Enrollment response must include QR SVG');
-    assert.ok(firstLoginRes.body.manual_secret, 'Enrollment response must include manual secret');
-    assert.ok(firstLoginRes.body.otpauth_uri.includes('issuer=APEX%20Window%20Asia'));
-    const firstPreAuth = firstLoginRes.body.pre_auth_token;
-    assert.ok(firstPreAuth, 'Enrollment response must issue pre_auth_token');
+    assert.strictEqual(firstLoginRes.body.status, 'otp_required', 'Existing Email-OTP account must require existing Email OTP first');
+    assert.strictEqual(firstLoginRes.body.method, 'email');
+    assert.strictEqual(firstLoginRes.body.totp_enrollment_after_otp, true, 'Must signal TOTP enrollment only after Email OTP succeeds');
+    assert.strictEqual(Boolean(firstLoginRes.body.totp_enrollment_required), false, 'Password-only login must NOT trigger TOTP QR enrollment');
+    assert.strictEqual(firstLoginRes.body.qr_svg, undefined, 'Password-only login must NOT return QR SVG');
+    assert.strictEqual(firstLoginRes.body.manual_secret, undefined, 'Password-only login must NOT return TOTP secret');
+    assert.strictEqual(firstLoginRes.body.otpauth_uri, undefined, 'Password-only login must NOT return otpauth URI');
+    const pwdOnlyPreAuth = firstLoginRes.body.pre_auth_token;
+    assert.ok(pwdOnlyPreAuth, 'Login challenge must issue pre_auth_token');
     const firstLoginCookie = String(firstLoginRes.headers['Set-Cookie'] || firstLoginRes.headers['set-cookie'] || '');
-    assert.strictEqual(/apex_session=/i.test(firstLoginCookie), false, 'No apex_session may be issued before first-login TOTP enrollment');
-    assert.ok(/apex_otp_challenge=/.test(firstLoginCookie), 'Enrollment must set HttpOnly apex_otp_challenge cookie');
+    assert.strictEqual(/apex_session=/i.test(firstLoginCookie), false, 'Password-only login must NOT issue apex_session');
+    assert.ok(/apex_otp_challenge=/.test(firstLoginCookie), 'Login challenge must set HttpOnly apex_otp_challenge cookie');
 
-    // Sanitized user doc must never leak totp_pending_secret_enc
+    // Raw DB state after password alone must NOT have pending TOTP secret or enrollment marker
+    const rawAfterPwdOnly = await db.getDoc('users', 'ext.firsttotp');
+    assert.ok(!rawAfterPwdOnly.totp_pending_secret_enc, 'Password alone must NOT create totp_pending_secret_enc');
+    assert.ok(!rawAfterPwdOnly.totp_enroll_verified_at, 'Password alone must NOT set totp_enroll_verified_at');
+
+    // Calling enroll-first-login with password-only pre_auth_token MUST FAIL with 403 otp_verification_required
+    const directEnrollBlocked = await invokeCiamReq('POST', '/api/auth/totp/enroll-first-login', {
+      headers: { 'x-forwarded-for': '127.0.0.1' },
+      body: { identifier: 'ext.firsttotp', totp_code: '123456', pre_auth_token: pwdOnlyPreAuth }
+    });
+    assert.strictEqual(directEnrollBlocked.statusCode, 403, 'Password-only token must be rejected from TOTP enrollment');
+    assert.strictEqual(directEnrollBlocked.body.error, 'otp_verification_required');
+    assert.strictEqual(/apex_session=/i.test(String(directEnrollBlocked.headers['Set-Cookie'] || directEnrollBlocked.headers['set-cookie'] || '')), false);
+    assert.strictEqual(Boolean((await db.getDoc('users', 'ext.firsttotp')).totp_enabled), false);
+
+    // 16c. Existing Email OTP succeeds -> rotates pre_auth_token -> issues TOTP QR (still NO apex_session!)
+    const resendExistingOtp = await invokeCiamReq('POST', '/api/auth/otp/request', {
+      headers: { 'x-forwarded-for': '127.0.0.1' },
+      body: { identifier: 'ext.firsttotp', purpose: 'login_2fa', pre_auth_token: pwdOnlyPreAuth }
+    });
+    assert.strictEqual(resendExistingOtp.statusCode, 200, 'Existing Email-OTP user must be able to request Email OTP');
+
+    const existingEmailOtp = await notifier.createAndSendOtpChallenge(await db.getDoc('users', 'ext.firsttotp'), 'login_2fa', '127.0.0.1');
+    const verifyExistingOtpRes = await invokeCiamReq('POST', '/api/auth/otp/verify', {
+      headers: { 'x-forwarded-for': '127.0.0.1' },
+      body: {
+        identifier: 'ext.firsttotp',
+        otp_code: existingEmailOtp.otp_code,
+        method: 'email',
+        pre_auth_token: pwdOnlyPreAuth
+      }
+    });
+    assert.strictEqual(verifyExistingOtpRes.statusCode, 200);
+    assert.strictEqual(verifyExistingOtpRes.body.totp_enrollment_required, true, 'Email OTP verification must transition to TOTP enrollment');
+    assert.strictEqual(verifyExistingOtpRes.body.email_otp_verified, true);
+    assert.strictEqual(verifyExistingOtpRes.body.method, 'totp_enroll');
+    assert.ok(verifyExistingOtpRes.body.qr_svg && verifyExistingOtpRes.body.qr_svg.startsWith('<svg '), 'Enrollment response must include QR SVG after Email OTP');
+    assert.ok(verifyExistingOtpRes.body.manual_secret, 'Enrollment response must include manual secret after Email OTP');
+    assert.ok(verifyExistingOtpRes.body.otpauth_uri.includes('issuer=APEX%20Window%20Asia'));
+    const rotatedEnrollPreAuth = verifyExistingOtpRes.body.pre_auth_token;
+    assert.ok(rotatedEnrollPreAuth && rotatedEnrollPreAuth !== pwdOnlyPreAuth, 'Email OTP step must rotate pre_auth_token');
+    const afterEmailOtpCookie = String(verifyExistingOtpRes.headers['Set-Cookie'] || verifyExistingOtpRes.headers['set-cookie'] || '');
+    assert.strictEqual(/apex_session=/i.test(afterEmailOtpCookie), false, 'No apex_session may be issued before TOTP enrollment completes');
+    assert.ok(/apex_otp_challenge=/.test(afterEmailOtpCookie), 'Enrollment must rotate HttpOnly apex_otp_challenge cookie');
+
+    // Sanitized user doc must never leak totp_pending_secret_enc, totp_secret_enc, or totp_enroll_verified_at
     const sanitizedPending = await invokeCollectionsRoute('GET', '/api/v1/db/users/ext.firsttotp', 'admin');
     assert.strictEqual(sanitizedPending.body.data.totp_pending_secret_enc, undefined, 'totp_pending_secret_enc must NEVER leak');
     assert.strictEqual(sanitizedPending.body.data.totp_secret_enc, undefined, 'totp_secret_enc must NEVER leak');
+    assert.strictEqual(sanitizedPending.body.data.totp_enroll_verified_at, undefined, 'totp_enroll_verified_at must NEVER leak');
 
-    // 16c. Anti-bypass: Email OTP request & verify must be blocked with 403 totp_enrollment_required
-    const bypassEmailReq = await invokeCiamReq('POST', '/api/auth/otp/request', {
-      headers: { 'x-forwarded-for': '127.0.0.1' },
-      body: { identifier: 'ext.firsttotp', purpose: 'login_2fa', pre_auth_token: firstPreAuth }
-    });
-    assert.strictEqual(bypassEmailReq.statusCode, 403);
-    assert.strictEqual(bypassEmailReq.body.error, 'totp_enrollment_required');
-
-    const bypassEmailVerify = await invokeCiamReq('POST', '/api/auth/otp/verify', {
-      headers: { 'x-forwarded-for': '127.0.0.1' },
-      body: { identifier: 'ext.firsttotp', otp_code: '123456', method: 'email', pre_auth_token: firstPreAuth }
-    });
-    assert.strictEqual(bypassEmailVerify.statusCode, 403);
-    assert.strictEqual(bypassEmailVerify.body.error, 'totp_enrollment_required');
-
-    // 16d. 2-client isolation: missing/forged pre_auth_token must fail with 403 even with valid 6-digit TOTP code
-    const firstSecret = firstLoginRes.body.manual_secret.replace(/\s+/g, '');
+    // Old password-only pre_auth_token must be rejected after rotation
+    const firstSecret = verifyExistingOtpRes.body.manual_secret.replace(/\s+/g, '');
     const firstCode = totpSec16.generateTotpCode(firstSecret);
+    const oldTokenEnroll = await invokeCiamReq('POST', '/api/auth/totp/enroll-first-login', {
+      headers: { 'x-forwarded-for': '127.0.0.1' },
+      body: { identifier: 'ext.firsttotp', totp_code: firstCode, pre_auth_token: pwdOnlyPreAuth }
+    });
+    assert.strictEqual(oldTokenEnroll.statusCode, 403, 'Unrotated password-only token must fail after Email OTP rotation');
 
+    // 16d. 2-client isolation, invalid code, valid TOTP activation & subsequent login
     const noTokenEnroll = await invokeCiamReq('POST', '/api/auth/totp/enroll-first-login', {
       headers: { 'x-forwarded-for': '203.0.113.77' },
       body: { identifier: 'ext.firsttotp', totp_code: firstCode }
@@ -2625,25 +2663,28 @@ async function runVerification() {
     // Invalid TOTP code must return 401 and log OTP-FAIL
     const badCodeEnroll = await invokeCiamReq('POST', '/api/auth/totp/enroll-first-login', {
       headers: { 'x-forwarded-for': '127.0.0.1' },
-      body: { identifier: 'ext.firsttotp', totp_code: firstCode === '000000' ? '111111' : '000000', pre_auth_token: firstPreAuth }
+      body: { identifier: 'ext.firsttotp', totp_code: firstCode === '000000' ? '111111' : '000000', pre_auth_token: rotatedEnrollPreAuth }
     });
     assert.strictEqual(badCodeEnroll.statusCode, 401);
     assert.strictEqual(badCodeEnroll.body.error, 'invalid_otp');
 
-    // Valid TOTP code + matching pre_auth_token must activate TOTP, issue apex_session & log TOTP-ENROLL
+    // Valid TOTP code + rotated pre_auth_token must activate TOTP, clear markers, issue apex_session & log TOTP-ENROLL
     const okEnroll = await invokeCiamReq('POST', '/api/auth/totp/enroll-first-login', {
       headers: { 'x-forwarded-for': '127.0.0.1' },
-      body: { identifier: 'ext.firsttotp', totp_code: firstCode, pre_auth_token: firstPreAuth }
+      body: { identifier: 'ext.firsttotp', totp_code: firstCode, pre_auth_token: rotatedEnrollPreAuth }
     });
     assert.strictEqual(okEnroll.statusCode, 200);
     assert.strictEqual(okEnroll.body.totp_enabled, true);
     assert.strictEqual(okEnroll.body.preferred_2fa_method, 'totp');
     const enrollCookies = String(okEnroll.headers['Set-Cookie'] || okEnroll.headers['set-cookie'] || '');
-    assert.ok(/apex_session=[^;]+/.test(enrollCookies), 'Successful first-login TOTP enrollment must issue apex_session cookie');
+    assert.ok(/apex_session=[^;]+/.test(enrollCookies), 'Successful TOTP enrollment after Email OTP must issue apex_session cookie');
+    const rawAfterEnroll = await db.getDoc('users', 'ext.firsttotp');
+    assert.strictEqual(rawAfterEnroll.totp_enroll_verified_at, null);
+    assert.strictEqual(rawAfterEnroll.totp_enroll_verified_via, null);
 
     const enrollLogs = await db.getAuditLogs(30);
     assert.ok(enrollLogs.some(l => l.event_code === 'OTP-FAIL' && l.actor_id === 'ext.firsttotp'));
-    assert.ok(enrollLogs.some(l => l.event_code === 'TOTP-ENROLL' && l.actor_id === 'ext.firsttotp' && l.details?.stage === 'first_login_forced'));
+    assert.ok(enrollLogs.some(l => l.event_code === 'TOTP-ENROLL' && l.actor_id === 'ext.firsttotp' && l.details?.stage === 'first_login_forced' && l.details?.verified_via === 'email_otp'));
 
     // Subsequent login must use normal dual-channel TOTP challenge (NOT forced enrollment)
     const nextLogin = await invokeCiamReq('POST', '/api/auth/login', {
@@ -2655,7 +2696,7 @@ async function runVerification() {
     assert.strictEqual(nextLogin.body.method, 'totp');
     assert.deepStrictEqual(nextLogin.body.available_methods, ['totp', 'email']);
 
-    // 16e. register-first-time with login_otp_external='true' & require_totp_first_login='true'
+    // 16e. New account via Invite/Registration OTP can proceed straight to TOTP enrollment
     await db.updateSystemSettings({ login_otp_external: 'true', require_totp_first_login: 'true' }, 'admin');
     const regUserCreate = await invokeCollectionsRoute('POST', '/api/v1/db/users', 'admin', {
       name: 'Reg First TOTP',
@@ -2702,7 +2743,10 @@ async function runVerification() {
     assert.strictEqual(regEnrollOk.body.totp_enabled, true);
     assert.ok(/apex_session=[^;]+/.test(String(regEnrollOk.headers['Set-Cookie'] || regEnrollOk.headers['set-cookie'] || '')));
 
-    console.log(' [OK] Forced First-Login Google Authenticator (TOTP) Enrollment & %20 URI verified');
+    const regLogs = await db.getAuditLogs(20);
+    assert.ok(regLogs.some(l => l.event_code === 'TOTP-ENROLL' && l.actor_id === 'ext.regtotp' && l.details?.verified_via === 'registration_invite_otp'));
+
+    console.log(' [OK] Forced First-Login Google Authenticator (Existing Email OTP Gate + Invite Onboarding + %20 URI) verified');
   } finally {
     await db.updateSystemSettings(
       {

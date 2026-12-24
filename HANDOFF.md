@@ -237,10 +237,10 @@
   - **แพตช์รอบนี้บน `Sec1` (`T2.14` — Forced First-Login Google Authenticator Enrollment & CIAM Framework v2.20.0 Zero-Impact Upgrade):**
     - **Forced First-Login TOTP Enrollment (`postgres.js`, `totp.js`, `rbac.js`, `ciam.js`, `ciam-admin-panel.js`):**
       - เพิ่ม `system_settings.require_totp_first_login: 'true'` และ Checkbox ใน `#v-settings`
-      - เพิ่ม `POST /api/auth/totp/enroll-first-login` (ผูก `pre_auth_token` + HttpOnly `apex_otp_challenge` cookie; ยังไม่ออก `apex_session` จนกว่าจะยืนยันรหัส 6 หลักผ่าน; บันทึก Audit `TOTP-ENROLL`)
-      - บังคับผูก Google Authenticator ทั้งใน `POST /api/auth/login` และหลัง `POST /api/auth/register-first-time` พร้อม Anti-Bypass Guard ปฏิเสธ Email OTP ด้วย `403 totp_enrollment_required`
+      - เพิ่ม `POST /api/auth/totp/enroll-first-login` (ผูก `pre_auth_token` ที่ผ่านการ rotate + `totp_enroll_verified_at` + HttpOnly `apex_otp_challenge` cookie; ยังไม่ออก `apex_session` จนกว่าจะยืนยันรหัส 6 หลักผ่าน; บันทึก Audit `TOTP-ENROLL` พร้อม `verified_via`)
+      - **PR #17 Security Fix:** บัญชีเดิมที่มี Email OTP แต่ยังไม่ผูก TOTP **ต้องยืนยัน Email OTP เดิมให้ผ่านก่อน** (`POST /api/auth/login` ส่ง `otp_required` + `totp_enrollment_after_otp: true` โดยไม่ส่ง QR/Secret และไม่สร้าง `totp_pending_secret_enc`; `POST /api/auth/otp/verify` เมื่อผ่าน Email OTP จึง rotate `pre_auth_token` และออก QR Code; หากเรียก `enroll-first-login` ด้วย token จาก password อย่างเดียวจะถูกปฏิเสธ `403 otp_verification_required`) ส่วนบัญชีใหม่ที่ผ่าน Invite/Registration OTP แล้ว (`POST /api/auth/register-first-time`) สามารถผูก TOTP ต่อได้ทันที (`verified_via: 'registration_invite_otp'`)
       - ปรับ `buildOtpAuthUri()` ใช้ RFC 3986 `%20` แทน `+` เพื่อแสดงชื่อ issuer สะอาดบน Google Authenticator iOS/Android
-      - เพิ่ม Modal `renderFirstLoginTotpEnrollModal()` 3 ขั้นตอน (ไม่มีปุ่มข้าม) ใน `ciam-admin-panel.js`
+      - เพิ่ม Modal `renderFirstLoginTotpEnrollModal()` 3 ขั้นตอน (ไม่มีปุ่มข้าม) และเชื่อมหลัง `renderLoginOtpModal` เมื่อ `out.totp_enrollment_required` ใน `ciam-admin-panel.js`
     - **CIAM Framework v2.20.0 Zero-Impact Upgrade (`audit-taxonomy.js`, `log-shipper.js`, `headers.js`, `postgres.js`, `ciam.js`, `copilot.js`, `blueprint.js`, `index.js`, `ciam-admin-panel.js`):**
       - **Strict Admin-Only Settings (§17.1):** บังคับ `admin`/`super_admin` + `users` บน API ตั้งค่าและจุดทดสอบ `/api/settings/ciam-sso/test*` (ปิดช่องโหว่เดิม), ซ่อนปุ่ม/เมนูตั้งค่าจาก non-admin, และอนุญาต `auditor` อ่าน Blueprint / Audit Logs แบบ Read-Only
       - **v2.17.0 Re-Auth (§14.7.2):** `/auth/start`, `/api/auth/sso/login`, และปุ่ม SSO บนหน้า Login ส่งต่อ `prompt=login&reason=idle_timeout` หลัง Idle Timeout

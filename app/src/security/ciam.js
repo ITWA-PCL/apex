@@ -1164,7 +1164,9 @@ router.post('/api/auth/login', authRateLimiter, async (req, res) => {
         userRecord.otp_password_verified_until ||
         userRecord.otp_challenge_token_hash ||
         userRecord.otp_purpose === 'login_2fa' ||
-        userRecord.totp_pending_secret_enc
+        userRecord.totp_pending_secret_enc ||
+        userRecord.totp_enroll_verified_at ||
+        userRecord.totp_enroll_verified_via
       ) {
         await db.updateDoc(
           'users',
@@ -1177,7 +1179,9 @@ router.post('/api/auth/login', authRateLimiter, async (req, res) => {
             otp_expires_at: null,
             otp_attempts: 0,
             otp_purpose: null,
-            totp_pending_secret_enc: null
+            totp_pending_secret_enc: null,
+            totp_enroll_verified_at: null,
+            totp_enroll_verified_via: null
           },
           userRecord.id
         );
@@ -1223,11 +1227,9 @@ router.post('/api/auth/login', authRateLimiter, async (req, res) => {
     }
 
     if (requires2fa && !trustedDeviceMatched) {
-      if (!hasTotpEnrolled && s.require_totp_first_login !== 'false') {
-        const enrollPayload = await issueFirstLoginTotpEnrollment(req, res, userRecord, s);
-        return res.json(enrollPayload);
-      }
-
+      // SECURITY FIX (PR #17): Never issue a TOTP enrollment QR code after password alone.
+      // Existing accounts protected by Email OTP MUST verify their existing Email OTP first;
+      // /api/auth/otp/verify will transition to TOTP enrollment after the Email OTP succeeds.
       const nowIso = new Date().toISOString();
       const pwdVerifiedUntil = new Date(Date.now() + 10 * 60 * 1000).toISOString();
       const preAuthToken = crypto.randomBytes(32).toString('hex');
@@ -1238,7 +1240,10 @@ router.post('/api/auth/login', authRateLimiter, async (req, res) => {
           otp_password_verified_at: nowIso,
           otp_password_verified_until: pwdVerifiedUntil,
           otp_challenge_token_hash: db.hashPassword(preAuthToken),
-          otp_attempts: 0
+          otp_attempts: 0,
+          totp_pending_secret_enc: null,
+          totp_enroll_verified_at: null,
+          totp_enroll_verified_via: null
         },
         userRecord.id
       );
@@ -1246,6 +1251,8 @@ router.post('/api/auth/login', authRateLimiter, async (req, res) => {
       const availableMethods = hasTotpEnrolled ? ['totp', 'email'] : ['email'];
       const activeMethod =
         hasTotpEnrolled && userRecord.preferred_2fa_method !== 'email' ? 'totp' : 'email';
+      const totpEnrollmentAfterOtp =
+        !hasTotpEnrolled && s.require_totp_first_login !== 'false';
 
       let challenge = null;
       if (activeMethod === 'email') {
@@ -1262,6 +1269,7 @@ router.post('/api/auth/login', authRateLimiter, async (req, res) => {
       return res.json({
         status: 'otp_required',
         otp_required: true,
+        totp_enrollment_after_otp: totpEnrollmentAfterOtp,
         method: activeMethod,
         available_methods: availableMethods,
         totp_enabled: hasTotpEnrolled,
@@ -1277,7 +1285,9 @@ router.post('/api/auth/login', authRateLimiter, async (req, res) => {
         message:
           activeMethod === 'totp'
             ? 'กรุณากรอกรหัส 6 หลักจากแอป Authenticator (หรือสลับไปใช้ Email OTP)'
-            : 'กรุณากรอกรหัส OTP 6 หลักที่ส่งไปยังอีเมล/Telegram ของคุณ'
+            : totpEnrollmentAfterOtp
+              ? 'กรุณายืนยันรหัส Email OTP เดิมก่อน (หลังผ่านแล้วระบบจะแสดง QR Code เพื่อผูก Google Authenticator)'
+              : 'กรุณากรอกรหัส OTP 6 หลักที่ส่งไปยังอีเมล/Telegram ของคุณ'
       });
     }
 
@@ -1447,13 +1457,6 @@ router.post('/api/auth/otp/request', authRateLimiter, async (req, res) => {
         return res.status(403).json({
           error: 'password_verification_required',
           message: 'กรุณายืนยันรหัสผ่านที่หน้าเข้าสู่ระบบจากอุปกรณ์เดียวกันให้ผ่านก่อนขอรหัส 2FA OTP'
-        });
-      }
-      const s = await db.getSystemSettings();
-      if (mustEnrollTotpBeforeEmail2fa(userRecord, s)) {
-        return res.status(403).json({
-          error: 'totp_enrollment_required',
-          message: 'ระบบบังคับให้ผูกแอป Google Authenticator (TOTP) ก่อนเข้าใช้งานครั้งแรก'
         });
       }
     }
@@ -1696,7 +1699,9 @@ router.post('/api/auth/register-first-time', authRateLimiter, async (req, res) =
     }
 
     if (requireForcedTotpEnroll) {
-      const enrollPayload = await issueFirstLoginTotpEnrollment(req, res, updatedUser, s);
+      const enrollPayload = await issueFirstLoginTotpEnrollment(req, res, updatedUser, s, {
+        verifiedVia: 'registration_invite_otp'
+      });
       return res.json({
         ...enrollPayload,
         registration_completed: true
@@ -1827,13 +1832,6 @@ router.post('/api/auth/otp/verify', authRateLimiter, async (req, res) => {
       });
     }
 
-    if (verifyMethod === 'email' && mustEnrollTotpBeforeEmail2fa(userRecord, s)) {
-      return res.status(403).json({
-        error: 'totp_enrollment_required',
-        message: 'ระบบบังคับให้ผูกแอป Google Authenticator (TOTP) ก่อนเข้าใช้งานครั้งแรก'
-      });
-    }
-
     let totpMatchedStep = null;
 
     if (verifyMethod === 'totp') {
@@ -1896,6 +1894,36 @@ router.post('/api/auth/otp/verify', authRateLimiter, async (req, res) => {
         });
         return res.status(401).json({ error: 'invalid_otp', message: 'รหัส OTP ไม่ถูกต้อง' });
       }
+    }
+
+    // SECURITY FIX (PR #17): After existing Email OTP succeeds, require TOTP enrollment
+    // before issuing a session when require_totp_first_login is enabled and TOTP is unenrolled.
+    const requireEnrollAfterEmailOtp =
+      verifyMethod === 'email' &&
+      !isAdManagedAccount(userRecord) &&
+      !hasTotpEnrolled &&
+      s.require_totp_first_login !== 'false';
+    if (requireEnrollAfterEmailOtp) {
+      await db.insertAuditLog({
+        eventCode: 'OTP-VERIFY',
+        actorId: userRecord.id,
+        actorEmail: userRecord.email || cleanId,
+        actorRole: userRecord.role,
+        ipAddress: clientIp,
+        targetResource: '/api/auth/otp/verify',
+        details: {
+          username: userRecord.username || userRecord.id,
+          method: 'email',
+          stage: 'pre_totp_enrollment_verified'
+        }
+      });
+      const enrollPayload = await issueFirstLoginTotpEnrollment(req, res, userRecord, s, {
+        verifiedVia: 'email_otp'
+      });
+      return res.json({
+        ...enrollPayload,
+        email_otp_verified: true
+      });
     }
 
     const clearedUser = await db.updateDoc(
@@ -1986,19 +2014,13 @@ router.post('/api/auth/otp/verify', authRateLimiter, async (req, res) => {
 // Self-Service 2FA (TOTP Authenticator + Email OTP) & Trusted Device (7-14d)
 // ============================================================================
 
-function mustEnrollTotpBeforeEmail2fa(userRecord, settings) {
-  if (!userRecord || isAdManagedAccount(userRecord)) return false;
-  const hasTotpEnrolled = Boolean(userRecord.totp_enabled && userRecord.totp_secret_enc);
-  if (hasTotpEnrolled) return false;
-  if (settings?.require_totp_first_login === 'false') return false;
-  const isExternal = isExternalAccount(userRecord);
-  return (
-    userRecord.otp_enabled === true ||
-    (isExternal && settings?.login_otp_external === 'true')
-  );
-}
-
-async function issueFirstLoginTotpEnrollment(req, res, userRecord, settings) {
+async function issueFirstLoginTotpEnrollment(
+  req,
+  res,
+  userRecord,
+  settings,
+  { verifiedVia = 'email_otp' } = {}
+) {
   const nowIso = new Date().toISOString();
   const pwdVerifiedUntil = new Date(Date.now() + 10 * 60 * 1000).toISOString();
   const preAuthToken = crypto.randomBytes(32).toString('hex');
@@ -2013,6 +2035,8 @@ async function issueFirstLoginTotpEnrollment(req, res, userRecord, settings) {
     userRecord.id,
     {
       totp_pending_secret_enc: totp.encryptTotpSecret(secret),
+      totp_enroll_verified_at: nowIso,
+      totp_enroll_verified_via: verifiedVia,
       otp_password_verified_at: nowIso,
       otp_password_verified_until: pwdVerifiedUntil,
       otp_challenge_token_hash: db.hashPassword(preAuthToken),
@@ -2133,10 +2157,19 @@ router.post('/api/auth/totp/enroll-first-login', authRateLimiter, async (req, re
       });
     }
 
-    if (!userRecord.totp_pending_secret_enc) {
-      return res.status(400).json({
-        error: 'no_pending_totp',
-        message: 'ไม่พบข้อมูลการสร้าง QR Code ที่รอการยืนยัน กรุณากลับไปเข้าสู่ระบบใหม่เพื่อสร้าง QR Code'
+    if (!userRecord.totp_enroll_verified_at || !userRecord.totp_pending_secret_enc) {
+      await db.insertAuditLog({
+        eventCode: 'OTP-FAIL',
+        actorId: userRecord.id,
+        actorEmail: userRecord.email || cleanId,
+        actorRole: userRecord.role,
+        ipAddress: clientIp,
+        targetResource: '/api/auth/totp/enroll-first-login',
+        details: { reason: 'existing_otp_verification_required_before_totp_enroll' }
+      });
+      return res.status(403).json({
+        error: 'otp_verification_required',
+        message: 'กรุณายืนยันรหัส Email OTP เดิมให้ผ่านก่อนผูกแอป Google Authenticator'
       });
     }
 
@@ -2170,6 +2203,8 @@ router.post('/api/auth/totp/enroll-first-login', authRateLimiter, async (req, re
       {
         totp_secret_enc: userRecord.totp_pending_secret_enc,
         totp_pending_secret_enc: null,
+        totp_enroll_verified_at: null,
+        totp_enroll_verified_via: null,
         totp_enabled: true,
         otp_enabled: true,
         preferred_2fa_method: 'totp',
@@ -2216,6 +2251,7 @@ router.post('/api/auth/totp/enroll-first-login', authRateLimiter, async (req, re
       details: {
         username: updatedUser.username || updatedUser.id,
         stage: 'first_login_forced',
+        verified_via: userRecord.totp_enroll_verified_via || 'unknown',
         preferred_2fa_method: 'totp',
         trusted_device_issued: Boolean(trustedInfo),
         ...(trustedInfo ? { trust_days: trustedInfo.trustDays, device_id: trustedInfo.deviceId } : {})

@@ -1076,7 +1076,7 @@
           <button type="button" class="apex-modal-close" id="btnCancelFirstTotp">← กลับ</button>
         </div>
         <p style="font-size:12px;color:#8b9bb0;margin:0 0 12px;line-height:1.5">
-          ${info?.registration_completed ? '✅ ตั้งรหัสผ่านครั้งแรกเรียบร้อยแล้ว — ' : ''}บัญชี <code>${esc(identifier)}</code> ต้องผูกแอป <strong>Google Authenticator</strong> หรือ <strong>Microsoft Authenticator</strong> เพื่อความปลอดภัยก่อนเข้าสู่ระบบ
+          ${info?.registration_completed ? '✅ ตั้งรหัสผ่านครั้งแรกเรียบร้อยแล้ว — ' : info?.email_otp_verified ? '✅ ยืนยัน Email OTP เดิมเรียบร้อยแล้ว — ' : ''}บัญชี <code>${esc(identifier)}</code> ต้องผูกแอป <strong>Google Authenticator</strong> หรือ <strong>Microsoft Authenticator</strong> เพื่อความปลอดภัยก่อนเข้าสู่ระบบ
         </p>
         <div id="apexFirstTotpError" class="apex-login-error" hidden></div>
         <div id="apexFirstTotpNotice" style="background:rgba(63,185,80,0.12);border:1px solid rgba(63,185,80,0.45);color:#7ee787;padding:8px 10px;border-radius:8px;font-size:12px;margin-bottom:10px" hidden></div>
@@ -1225,6 +1225,7 @@
           : ['email'];
     let activeMethod = availableMethods.includes(info.method) ? info.method : availableMethods[0];
     let emailSentThisChallenge = activeMethod === 'email';
+    const enrollAfterOtp = info.totp_enrollment_after_otp === true;
     const tdEnabled = info.trusted_device_enabled === true;
     const tdDefaultDays = Math.min(14, Math.max(7, Number(info.trusted_device_default_days) || 14));
 
@@ -1261,7 +1262,7 @@
             <input type="text" id="apexLoginOtpCode" maxlength="6" inputmode="numeric" autocomplete="one-time-code" required placeholder="000000" style="text-align:center;font-size:20px;letter-spacing:6px">
           </label>
           ${
-            tdEnabled
+            tdEnabled && !enrollAfterOtp
               ? `<div style="background:#070d16;border:1px solid #1c2a3d;border-radius:10px;padding:10px 12px;margin:10px 0 14px;font-size:12px;color:#cbd5e1">
                    <label style="display:flex;align-items:center;gap:8px;cursor:pointer">
                      <input type="checkbox" id="apexOtpRememberDevice" style="width:16px;height:16px">
@@ -1321,7 +1322,7 @@
         if (resendBtn) resendBtn.hidden = true;
       } else {
         if (descEl) {
-          descEl.innerHTML = `ระบบส่งรหัส OTP 6 หลักสำหรับบัญชี <code>${esc(identifier)}</code> ไปยัง ${maskedEmail ? `<code>${esc(maskedEmail)}</code> และ ` : ''}Telegram แล้ว (มีอายุ 5 นาที)`;
+          descEl.innerHTML = `ระบบส่งรหัส OTP 6 หลักสำหรับบัญชี <code>${esc(identifier)}</code> ไปยัง ${maskedEmail ? `<code>${esc(maskedEmail)}</code> และ ` : ''}Telegram แล้ว (มีอายุ 5 นาที)${enrollAfterOtp ? '<br>หลังยืนยันรหัส OTP เดิมแล้ว ระบบจะแสดง QR Code เพื่อผูก Google Authenticator' : ''}`;
         }
         if (codeLabel) codeLabel.textContent = 'รหัส Email / Telegram OTP 6 หลัก *';
         if (resendBtn) resendBtn.hidden = false;
@@ -1408,6 +1409,16 @@
           return;
         }
         modal.remove();
+        if (out.totp_enrollment_required) {
+          renderFirstLoginTotpEnrollModal(
+            {
+              ...out,
+              identifier: out.identifier || identifier
+            },
+            onDone
+          );
+          return;
+        }
         if (out.must_change_password) {
           renderForcedPasswordChangeModal(out.user, out.password_days_left, onDone, { forced: true });
           return;

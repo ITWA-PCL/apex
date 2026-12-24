@@ -87,12 +87,17 @@ sequenceDiagram
             API->>DB: Verify SHA-256 tokenHash + touchTrustedDevice
             API->>DB: Check 90-day password rotation -> issueSession (Log SSO-01)
         else TOTP Not Enrolled & require_totp_first_login === true
-            API->>TOTP: Generate pending secret + otpauth:// (%20) + QR SVG
-            API-->>UI: 200 { totp_enrollment_required: true, qr_svg, manual_secret, pre_auth_token } + HttpOnly apex_otp_challenge
+            API->>DB: Clear totp_pending_secret_enc + totp_enroll_verified_at
+            API->>Notify: Dispatch existing 6-digit Email OTP (login_2fa)
+            API-->>UI: 200 { otp_required: true, method: "email", totp_enrollment_after_otp: true, pre_auth_token }
+            User->>UI: Verify existing Email OTP first
+            UI->>API: POST /api/auth/otp/verify (pre_auth_token, otp_code, method: "email")
+            API->>TOTP: Rotate pre_auth_token + set totp_enroll_verified_at + generate QR SVG (%20)
+            API-->>UI: 200 { totp_enrollment_required: true, email_otp_verified: true, qr_svg, manual_secret, rotated pre_auth_token }
             User->>UI: Scan QR with Google Authenticator & submit 6-digit code
-            UI->>API: POST /api/auth/totp/enroll-first-login (pre_auth_token, totp_code, remember_device, trust_days)
-            API->>TOTP: Verify RFC 6238 code (replay step saved)
-            API->>DB: Activate totp_enabled + preferred_2fa_method=totp + issueSession (Log TOTP-ENROLL)
+            UI->>API: POST /api/auth/totp/enroll-first-login (rotated pre_auth_token, totp_code, remember_device, trust_days)
+            API->>TOTP: Require totp_enroll_verified_at & verify RFC 6238 code (replay step saved)
+            API->>DB: Activate totp_enabled + clear enrollment markers + issueSession (Log TOTP-ENROLL)
         else New or Untrusted Device
             API->>DB: Store otp_challenge_token_hash + 10m verified window
             opt Active Method is email
