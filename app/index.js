@@ -48,7 +48,8 @@ app.get('/api/health', async (req, res) => {
     ciam_v2_9_0: true,
     ciam_v2_16_0: true,
     ciam_v2_19_0: true,
-    framework_version: ciamRouter.CIAM_FRAMEWORK_VERSION || '2.19.0',
+    ciam_v2_20_0: true,
+    framework_version: ciamRouter.CIAM_FRAMEWORK_VERSION || '2.20.0',
     authenticated: Boolean(req.apexAuthenticated),
     timestamp: new Date().toISOString()
   });

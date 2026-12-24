@@ -4,9 +4,18 @@
  */
 const express = require('express');
 const db = require('../db/postgres');
-const { extractClientIp } = require('./headers');
+const {
+  extractClientIp,
+  validateOutboundUrl,
+  createEndpointRateLimiter,
+  enforceJsonPayloadCap
+} = require('./headers');
 
 const router = express.Router();
+const copilotChatLimiter = createEndpointRateLimiter({ name: 'ai-copilot', limit: 30, windowMs: 60000, skipWhitelist: true });
+const aiPayloadCap = enforceJsonPayloadCap(2 * 1024 * 1024);
+
+router.use(['/api/settings/ai', '/api/ai', '/api/v1/ai'], aiPayloadCap);
 
 const ZERO_TRAINING_PRIVACY_HEADERS = {
   'X-OpenAI-Data-Controls': 'opt-out',
@@ -28,7 +37,9 @@ function maskAiKey(val) {
 }
 
 function isCopilotAdmin(user) {
-  return Boolean(user && user.role === 'admin' && user.permissions?.includes('users'));
+  if (!user) return false;
+  const role = String(user.role || '').toLowerCase();
+  return Boolean((role === 'admin' || role === 'super_admin') && user.permissions?.includes('users'));
 }
 
 /**
@@ -144,6 +155,12 @@ router.put('/api/settings/ai', async (req, res) => {
     if (keyVal && !String(keyVal).includes('••••') && !String(keyVal).includes('...')) {
       updates.ai_api_key = String(keyVal).trim();
     }
+    if (updates.ai_provider_url) {
+      const urlCheck = validateOutboundUrl(updates.ai_provider_url, { allowHttpLocal: false });
+      if (!urlCheck.ok) {
+        return res.status(400).json({ error: 'invalid_url', message: urlCheck.message });
+      }
+    }
 
     await db.updateSystemSettings(updates, req.apexUser.id);
     await db.insertAuditLog({
@@ -178,11 +195,13 @@ router.post('/api/settings/ai/test', async (req, res) => {
         message: 'ยังไม่ได้ระบุ AI API Key — ระบบพร้อมใช้งานในโหมด Internal Read-Only (Zero-Cost / Zero-Data-Exit)'
       });
     }
-    if (!providerUrl || !/^https:\/\//i.test(providerUrl)) {
+    const urlCheck = validateOutboundUrl(providerUrl, { allowHttpLocal: false });
+    if (!urlCheck.ok) {
       return res.status(400).json({
         status: 'invalid_url',
+        error: 'invalid_url',
         connected: false,
-        message: 'Provider Endpoint ต้องเป็น HTTPS URL ที่ถูกต้อง'
+        message: urlCheck.message
       });
     }
     const startedAt = Date.now();
@@ -191,6 +210,7 @@ router.post('/api/settings/ai/test', async (req, res) => {
     try {
       const resp = await fetch(providerUrl, {
         method: 'POST',
+        redirect: 'manual',
         headers: {
           'Content-Type': 'application/json',
           Authorization: `Bearer ${apiKey}`,
@@ -254,8 +274,9 @@ async function handleCopilotChat(req, res) {
     const { summaryText } = await buildReadOnlyCopilotSummary(req.apexUser, question);
     let finalAnswer = summaryText;
 
-    // Optional External LLM refinement only if API key & HTTPS provider URL are explicitly configured
-    if (s.ai_api_key && /^https:\/\//i.test(String(s.ai_provider_url || ''))) {
+    // Optional External LLM refinement only if API key & validated non-SSRF HTTPS provider URL are explicitly configured
+    const llmUrlCheck = s.ai_provider_url ? validateOutboundUrl(s.ai_provider_url, { allowHttpLocal: false }) : { ok: false };
+    if (s.ai_api_key && llmUrlCheck.ok) {
       try {
         const controller = new AbortController();
         const timer = setTimeout(() => controller.abort(), 8000);
@@ -266,6 +287,7 @@ async function handleCopilotChat(req, res) {
         const safeContext = sanitizeContextForPrivacy(summaryText);
         const llmResp = await fetch(s.ai_provider_url, {
           method: 'POST',
+          redirect: 'manual',
           headers: {
             'Content-Type': 'application/json',
             Authorization: `Bearer ${s.ai_api_key}`,
@@ -303,8 +325,8 @@ async function handleCopilotChat(req, res) {
   }
 }
 
-router.post('/api/v1/ai/copilot/query', handleCopilotChat);
-router.post('/api/ai/chat', handleCopilotChat);
+router.post('/api/v1/ai/copilot/query', copilotChatLimiter, handleCopilotChat);
+router.post('/api/ai/chat', copilotChatLimiter, handleCopilotChat);
 
 module.exports = {
   router,

@@ -399,6 +399,7 @@ const PUBLIC_API_PATHS = new Set([
   '/api/auth/register-first-time',
   '/api/auth/otp/request',
   '/api/auth/otp/verify',
+  '/api/auth/totp/enroll-first-login',
   '/api/auth/sso/login',
   '/api/auth/sso/callback',
   '/api/auth/sso/logout'

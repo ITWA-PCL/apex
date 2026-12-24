@@ -7,6 +7,8 @@ const { Pool } = require('pg');
 const crypto = require('crypto');
 const fs = require('fs');
 const path = require('path');
+const { resolveAuditTaxonomy, redactSensitiveDetails } = require('../security/audit-taxonomy');
+const logShipper = require('../security/log-shipper');
 
 function hashPassword(plainText) {
   const salt = crypto.randomBytes(16).toString('hex');
@@ -92,6 +94,7 @@ const DEFAULT_SYSTEM_SETTINGS = {
   ciam_post_logout_redirect_uri: 'https://apex.windowasia.com/auth/start',
   ciam_portal_url: 'https://ciam.windowasia.com/portal',
   ciam_management_api_key: '',
+  ciam_log_ingest_enabled: 'true',
   ciam_allowed_ips: '157.173.219.153,172.18.0.1,127.0.0.1,::1',
   ciam_auto_provision_group: 'viewer',
   ciam_session_ttl_minutes: '480',
@@ -123,6 +126,7 @@ const DEFAULT_SYSTEM_SETTINGS = {
   smtp_from: 'APEX Security <noreply@windowasia.com>',
   email_webhook_url: '',
   login_otp_external: 'false',
+  require_totp_first_login: 'true',
   trusted_device_enabled: 'false',
   trusted_device_days: '14'
 };
@@ -263,6 +267,11 @@ async function initDatabase() {
           CREATE TABLE IF NOT EXISTS transaction_logs (
             id SERIAL PRIMARY KEY,
             event_code VARCHAR(32) NOT NULL,
+            event_id INTEGER NOT NULL DEFAULT 5603,
+            category VARCHAR(32) NOT NULL DEFAULT 'SPOKE_APP',
+            severity VARCHAR(16) NOT NULL DEFAULT 'INFO',
+            status VARCHAR(16) NOT NULL DEFAULT 'SUCCESS',
+            external_event_id VARCHAR(96),
             actor_id VARCHAR(128),
             actor_email VARCHAR(255),
             actor_role VARCHAR(64),
@@ -271,11 +280,19 @@ async function initDatabase() {
             details JSONB NOT NULL DEFAULT '{}'::jsonb,
             created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
           );
+          ALTER TABLE transaction_logs ADD COLUMN IF NOT EXISTS event_id INTEGER NOT NULL DEFAULT 5603;
+          ALTER TABLE transaction_logs ADD COLUMN IF NOT EXISTS category VARCHAR(32) NOT NULL DEFAULT 'SPOKE_APP';
+          ALTER TABLE transaction_logs ADD COLUMN IF NOT EXISTS severity VARCHAR(16) NOT NULL DEFAULT 'INFO';
+          ALTER TABLE transaction_logs ADD COLUMN IF NOT EXISTS status VARCHAR(16) NOT NULL DEFAULT 'SUCCESS';
+          ALTER TABLE transaction_logs ADD COLUMN IF NOT EXISTS external_event_id VARCHAR(96);
           UPDATE transaction_logs SET ip_address = '127.0.0.1 (SYSTEM)' WHERE ip_address IS NULL OR TRIM(ip_address) = '';
           ALTER TABLE transaction_logs ALTER COLUMN ip_address SET DEFAULT '127.0.0.1 (SYSTEM)';
           ALTER TABLE transaction_logs ALTER COLUMN ip_address SET NOT NULL;
           CREATE INDEX IF NOT EXISTS idx_tx_logs_created_at ON transaction_logs(created_at DESC);
           CREATE INDEX IF NOT EXISTS idx_tx_logs_event_code ON transaction_logs(event_code);
+          CREATE INDEX IF NOT EXISTS idx_tx_logs_event_id ON transaction_logs(event_id);
+          CREATE INDEX IF NOT EXISTS idx_tx_logs_category ON transaction_logs(category);
+          CREATE INDEX IF NOT EXISTS idx_tx_logs_severity ON transaction_logs(severity);
           CREATE INDEX IF NOT EXISTS idx_tx_logs_ip ON transaction_logs(ip_address);
 
           CREATE TABLE IF NOT EXISTS active_sessions (
@@ -583,54 +600,170 @@ async function insertAuditLog({
   actorRole = '',
   ipAddress = '127.0.0.1 (SYSTEM)',
   targetResource = '',
-  details = {}
+  details = {},
+  eventId,
+  category,
+  severity,
+  status,
+  skipCiamShip = false
 }) {
   const safeIp = String(ipAddress || '').trim() || '127.0.0.1 (SYSTEM)';
+  const safeDetails = redactSensitiveDetails(details || {});
+  const tax = resolveAuditTaxonomy(eventCode, safeDetails, {
+    event_id: eventId,
+    category,
+    severity,
+    status
+  });
+  const externalEventId = `apex-tx-${Date.now()}-${crypto.randomBytes(4).toString('hex')}`;
+  const createdAtIso = new Date().toISOString();
+
+  let savedRow = {
+    id: null,
+    event_code: eventCode,
+    event_id: tax.event_id,
+    category: tax.category,
+    severity: tax.severity,
+    status: tax.status,
+    external_event_id: externalEventId,
+    actor_id: actorId,
+    actor_email: actorEmail,
+    actor_role: actorRole,
+    ip_address: safeIp,
+    target_resource: targetResource,
+    details: safeDetails,
+    created_at: createdAtIso
+  };
+
   if (usePostgres) {
-    await pool.query(
+    const res = await pool.query(
       `INSERT INTO transaction_logs
-       (event_code, actor_id, actor_email, actor_role, ip_address, target_resource, details, created_at)
-       VALUES ($1, $2, $3, $4, $5, $6, $7::jsonb, NOW())`,
+       (event_code, event_id, category, severity, status, external_event_id, actor_id, actor_email, actor_role, ip_address, target_resource, details, created_at)
+       VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12::jsonb, NOW())
+       RETURNING id, created_at`,
       [
         eventCode,
+        tax.event_id,
+        tax.category,
+        tax.severity,
+        tax.status,
+        externalEventId,
         actorId,
         actorEmail,
         actorRole,
         safeIp,
         targetResource,
-        JSON.stringify(details || {})
+        JSON.stringify(safeDetails)
       ]
     );
+    if (res.rows[0]) {
+      savedRow.id = res.rows[0].id;
+      savedRow.created_at = res.rows[0].created_at;
+    }
   } else {
-    memoryStore.transaction_logs.unshift({
-      id: memoryStore.transaction_logs.length + 1,
-      event_code: eventCode,
-      actor_id: actorId,
-      actor_email: actorEmail,
-      actor_role: actorRole,
-      ip_address: safeIp,
-      target_resource: targetResource,
-      details,
-      created_at: new Date().toISOString()
-    });
+    savedRow.id = memoryStore.transaction_logs.length + 1;
+    memoryStore.transaction_logs.unshift(savedRow);
     memoryStore.transaction_logs = memoryStore.transaction_logs.slice(0, 500);
     saveFallbackStore();
   }
+
+  if (!skipCiamShip) {
+    logShipper.enqueueLogShipToCiam(savedRow, () => getSystemSettings());
+  }
+  return savedRow;
 }
 
-async function getAuditLogs(limit = 100) {
-  const safeLimit = Math.min(Math.max(1, Number(limit) || 100), 500);
+async function getAuditLogs(limitOrOptions = 100) {
+  const opts =
+    limitOrOptions && typeof limitOrOptions === 'object'
+      ? limitOrOptions
+      : { limit: limitOrOptions };
+  const safeLimit = Math.min(Math.max(1, Number(opts.limit) || 100), 500);
+  const filterEventId =
+    opts.event_id !== undefined && opts.event_id !== null && String(opts.event_id).trim() !== ''
+      ? Number(opts.event_id)
+      : null;
+  const filterCategory = opts.category ? String(opts.category).trim().toUpperCase() : '';
+  const filterSeverity = opts.severity ? String(opts.severity).trim().toUpperCase() : '';
+  const filterStatus = opts.status ? String(opts.status).trim().toUpperCase() : '';
+  const filterSearch = opts.search ? String(opts.search).trim().toLowerCase() : '';
+  const filterFromMs = opts.date_from ? Date.parse(String(opts.date_from)) : NaN;
+  const filterToMs = opts.date_to ? Date.parse(String(opts.date_to)) : NaN;
+
   if (usePostgres) {
+    const clauses = [];
+    const params = [];
+    if (Number.isFinite(filterEventId)) {
+      params.push(filterEventId);
+      clauses.push(`event_id = $${params.length}`);
+    }
+    if (filterCategory) {
+      params.push(filterCategory);
+      clauses.push(`UPPER(category) = $${params.length}`);
+    }
+    if (filterSeverity) {
+      params.push(filterSeverity);
+      clauses.push(`UPPER(severity) = $${params.length}`);
+    }
+    if (filterStatus) {
+      params.push(filterStatus);
+      clauses.push(`UPPER(status) = $${params.length}`);
+    }
+    if (Number.isFinite(filterFromMs)) {
+      params.push(new Date(filterFromMs).toISOString());
+      clauses.push(`created_at >= $${params.length}::timestamptz`);
+    }
+    if (Number.isFinite(filterToMs)) {
+      params.push(new Date(filterToMs).toISOString());
+      clauses.push(`created_at <= $${params.length}::timestamptz`);
+    }
+    if (filterSearch) {
+      params.push(`%${filterSearch}%`);
+      const idx = params.length;
+      clauses.push(
+        `(LOWER(COALESCE(event_code,'')) LIKE $${idx} OR LOWER(COALESCE(actor_id,'')) LIKE $${idx} OR LOWER(COALESCE(actor_email,'')) LIKE $${idx} OR LOWER(COALESCE(target_resource,'')) LIKE $${idx} OR LOWER(COALESCE(ip_address,'')) LIKE $${idx} OR LOWER(details::text) LIKE $${idx})`
+      );
+    }
+    params.push(safeLimit);
+    const whereSql = clauses.length ? `WHERE ${clauses.join(' AND ')}` : '';
     const res = await pool.query(
-      `SELECT id, event_code, actor_id, actor_email, actor_role, ip_address, target_resource, details, created_at
+      `SELECT id, event_code, event_id, category, severity, status, external_event_id, actor_id, actor_email, actor_role, ip_address, target_resource, details, created_at
        FROM transaction_logs
+       ${whereSql}
        ORDER BY created_at DESC
-       LIMIT $1`,
-      [safeLimit]
+       LIMIT $${params.length}`,
+      params
     );
     return res.rows;
   }
-  return memoryStore.transaction_logs.slice(0, safeLimit);
+
+  return memoryStore.transaction_logs
+    .filter(row => {
+      const tax = resolveAuditTaxonomy(row.event_code, row.details, row);
+      if (Number.isFinite(filterEventId) && Number(tax.event_id) !== filterEventId) return false;
+      if (filterCategory && tax.category !== filterCategory) return false;
+      if (filterSeverity && tax.severity !== filterSeverity) return false;
+      if (filterStatus && tax.status !== filterStatus) return false;
+      const rowMs = row.created_at ? Date.parse(row.created_at) : NaN;
+      if (Number.isFinite(filterFromMs) && (!Number.isFinite(rowMs) || rowMs < filterFromMs)) return false;
+      if (Number.isFinite(filterToMs) && (!Number.isFinite(rowMs) || rowMs > filterToMs)) return false;
+      if (filterSearch) {
+        const hay = [
+          row.event_code,
+          tax.event_id,
+          row.actor_id,
+          row.actor_email,
+          row.target_resource,
+          row.ip_address,
+          JSON.stringify(row.details || {})
+        ]
+          .join(' ')
+          .toLowerCase();
+        if (!hay.includes(filterSearch)) return false;
+      }
+      return true;
+    })
+    .slice(0, safeLimit);
 }
 
 function isUsingPostgres() {

@@ -519,18 +519,46 @@
   }
   window.__APEX_ON_401__ = handleUnauthorizedRedirect;
 
-  async function fetchCiamSettings() {
+  async function fetchCiamSettings(filters) {
+    if (!isStrictAdminUser(sessionInfo?.user)) return;
     try {
       const res = await fetch('/api/settings/ciam-sso');
       if (res.ok) ciamSettings = await res.json();
     } catch (_) {}
     try {
-      const logRes = await fetch('/api/v1/audit/logs?limit=80');
+      const f = filters || auditFilters || {};
+      const qs = new URLSearchParams({ limit: '100' });
+      if (f.event_id) qs.set('event_id', f.event_id);
+      if (f.category) qs.set('category', f.category);
+      if (f.severity) qs.set('severity', f.severity);
+      if (f.status) qs.set('status', f.status);
+      if (f.search) qs.set('search', f.search);
+      const logRes = await fetch(`/api/v1/audit-logs?${qs.toString()}`);
       if (logRes.ok) {
         const d = await logRes.json();
         auditLogs = d.logs || [];
       }
     } catch (_) {}
+  }
+
+  let auditFilters = { event_id: '', category: '', severity: '', status: '', search: '' };
+
+  function isStrictAdminUser(user) {
+    if (!user) return false;
+    const r = String(user.role || '').toLowerCase();
+    if (r !== 'admin' && r !== 'super_admin') return false;
+    if (Array.isArray(user.permissions) && !user.permissions.includes('users')) return false;
+    return true;
+  }
+
+  function buildAuditExportQuery() {
+    const qs = new URLSearchParams({ limit: '500' });
+    if (auditFilters.event_id) qs.set('event_id', auditFilters.event_id);
+    if (auditFilters.category) qs.set('category', auditFilters.category);
+    if (auditFilters.severity) qs.set('severity', auditFilters.severity);
+    if (auditFilters.status) qs.set('status', auditFilters.status);
+    if (auditFilters.search) qs.set('search', auditFilters.search);
+    return qs.toString();
   }
 
   // ==========================================================================
@@ -670,7 +698,9 @@
 
     overlay.querySelectorAll('.apex-sso-btn').forEach(btn => {
       btn.addEventListener('click', () => {
-        window.location.href = '/api/auth/sso/login';
+        window.location.href = isIdleExpired
+          ? '/api/auth/sso/login?prompt=login&reason=idle_timeout'
+          : '/api/auth/sso/login';
       });
     });
 
@@ -735,6 +765,20 @@
             submitBtn.disabled = false;
             submitBtn.textContent = 'เข้าสู่ระบบ (Sign In) →';
           }
+          return;
+        }
+
+        if (out.totp_enrollment_required) {
+          overlay.hidden = true;
+          renderFirstLoginTotpEnrollModal(
+            {
+              ...out,
+              identifier: out.identifier || usernameVal
+            },
+            () => {
+              window.location.reload();
+            }
+          );
           return;
         }
 
@@ -983,12 +1027,170 @@
           }
         } catch (_) {}
         modal.remove();
+        if (out.totp_enrollment_required) {
+          const loginOv = document.getElementById('apex-login-overlay');
+          if (loginOv) loginOv.hidden = true;
+          renderFirstLoginTotpEnrollModal(
+            {
+              ...out,
+              identifier: out.identifier || idInput.value.trim()
+            },
+            () => {
+              window.location.reload();
+            }
+          );
+          return;
+        }
         window.location.reload();
       } catch (_) {
         errBox.textContent = 'เกิดข้อผิดพลาดในการเชื่อมต่อเซิร์ฟเวอร์';
         errBox.hidden = false;
         submitBtn.disabled = false;
         submitBtn.textContent = 'ยืนยันลงทะเบียนและเข้าสู่ระบบ →';
+      }
+    });
+  }
+
+  function renderFirstLoginTotpEnrollModal(info, onDone) {
+    const identifier = info?.identifier || '';
+    const preAuthToken = info?.pre_auth_token || '';
+    const manualSecret = info?.manual_secret || '';
+    const qrSvg = info?.qr_svg || '';
+    const tdEnabled = info?.trusted_device_enabled === true;
+    const tdDefaultDays = Math.min(14, Math.max(7, Number(info?.trusted_device_default_days) || 14));
+
+    let modal = document.getElementById('apex-first-login-totp-modal');
+    if (modal) modal.remove();
+
+    modal = document.createElement('div');
+    modal.id = 'apex-first-login-totp-modal';
+    modal.className = 'apex-pwd-modal-overlay noprint';
+
+    modal.innerHTML = `
+      <div class="apex-pwd-modal-card" style="max-width:480px;max-height:92vh;overflow-y:auto">
+        <div class="apex-modal-head" style="margin-bottom:8px">
+          <div style="display:flex;align-items:center;gap:8px">
+            <span style="font-size:22px">📱</span>
+            <h2 style="font-size:16px;font-weight:700;margin:0;color:#f0f6fc">ผูก Google Authenticator ครั้งแรก (บังคับ)</h2>
+          </div>
+          <button type="button" class="apex-modal-close" id="btnCancelFirstTotp">← กลับ</button>
+        </div>
+        <p style="font-size:12px;color:#8b9bb0;margin:0 0 12px;line-height:1.5">
+          ${info?.registration_completed ? '✅ ตั้งรหัสผ่านครั้งแรกเรียบร้อยแล้ว — ' : ''}บัญชี <code>${esc(identifier)}</code> ต้องผูกแอป <strong>Google Authenticator</strong> หรือ <strong>Microsoft Authenticator</strong> เพื่อความปลอดภัยก่อนเข้าสู่ระบบ
+        </p>
+        <div id="apexFirstTotpError" class="apex-login-error" hidden></div>
+        <div id="apexFirstTotpNotice" style="background:rgba(63,185,80,0.12);border:1px solid rgba(63,185,80,0.45);color:#7ee787;padding:8px 10px;border-radius:8px;font-size:12px;margin-bottom:10px" hidden></div>
+
+        <div style="background:#070d16;border:1px solid #1c2a3d;border-radius:10px;padding:12px;margin-bottom:10px">
+          <div style="font-size:12px;font-weight:600;color:#f0f6fc;margin-bottom:8px">ขั้นที่ 1: เปิดแอป Google Authenticator แล้วกด + → สแกน QR Code</div>
+          <div style="display:flex;justify-content:center;background:#ffffff;padding:12px;border-radius:10px">
+            ${qrSvg}
+          </div>
+        </div>
+
+        <div style="background:#070d16;border:1px solid #1c2a3d;border-radius:10px;padding:10px 12px;margin-bottom:12px">
+          <div style="font-size:12px;font-weight:600;color:#f0f6fc;margin-bottom:6px">ขั้นที่ 2: หรือคัดลอก Secret Key ไปกรอกด้วยตนเอง</div>
+          <div style="display:flex;gap:6px">
+            <input type="text" readonly value="${esc(manualSecret)}" style="flex:1;padding:6px 8px;border-radius:6px;border:1px solid #2b3b54;background:#0b111b;color:#f0f6fc;font-family:monospace;font-size:12.5px">
+            <button type="button" class="btn sm" id="btnCopyFirstTotpKey">📋 คัดลอก</button>
+          </div>
+        </div>
+
+        <form id="apexFirstTotpForm">
+          <label class="apex-login-field">
+            <span>ขั้นที่ 3: กรอกรหัส 6 หลักจากแอป Authenticator *</span>
+            <input type="text" id="apexFirstTotpCode" maxlength="6" inputmode="numeric" autocomplete="one-time-code" required placeholder="000000" style="text-align:center;font-size:20px;letter-spacing:6px">
+          </label>
+          ${
+            tdEnabled
+              ? `<div style="background:#070d16;border:1px solid #1c2a3d;border-radius:10px;padding:10px 12px;margin:10px 0 14px;font-size:12px;color:#cbd5e1">
+                   <label style="display:flex;align-items:center;gap:8px;cursor:pointer">
+                     <input type="checkbox" id="apexFirstTotpRememberDevice" style="width:16px;height:16px">
+                     <span>🛡️ จดจำอุปกรณ์นี้ไว้ (ไม่ต้องกรอก 2FA ซ้ำบนเครื่องนี้)</span>
+                   </label>
+                   <div id="apexFirstTotpTrustDaysRow" style="margin-top:8px;display:none;align-items:center;gap:8px;color:#9fb1c6">
+                     <span>ระยะเวลาจดจำ:</span>
+                     <select id="apexFirstTotpTrustDays" style="padding:4px 8px;border-radius:6px;border:1px solid #2b3b54;background:#0b111b;color:#f0f6fc">
+                       <option value="7" ${tdDefaultDays === 7 ? 'selected' : ''}>7 วัน</option>
+                       <option value="10" ${tdDefaultDays === 10 ? 'selected' : ''}>10 วัน</option>
+                       <option value="14" ${tdDefaultDays === 14 ? 'selected' : ''}>14 วัน</option>
+                     </select>
+                   </div>
+                 </div>`
+              : ''
+          }
+          <button type="submit" class="apex-login-submit" id="btnVerifyFirstTotp">ยืนยันผูก Google Authenticator และเข้าสู่ระบบ →</button>
+        </form>
+      </div>
+    `;
+
+    document.body.appendChild(modal);
+    const errBox = modal.querySelector('#apexFirstTotpError');
+    const noticeBox = modal.querySelector('#apexFirstTotpNotice');
+    const codeInput = modal.querySelector('#apexFirstTotpCode');
+    const submitBtn = modal.querySelector('#btnVerifyFirstTotp');
+    const remChk = modal.querySelector('#apexFirstTotpRememberDevice');
+    const daysRow = modal.querySelector('#apexFirstTotpTrustDaysRow');
+    const daysSel = modal.querySelector('#apexFirstTotpTrustDays');
+
+    codeInput?.focus();
+
+    remChk?.addEventListener('change', () => {
+      if (daysRow) daysRow.style.display = remChk.checked ? 'flex' : 'none';
+    });
+
+    modal.querySelector('#btnCopyFirstTotpKey')?.addEventListener('click', async () => {
+      try {
+        await navigator.clipboard.writeText(manualSecret.replace(/\s+/g, ''));
+        errBox.hidden = true;
+        noticeBox.textContent = 'คัดลอก Secret Key แล้ว';
+        noticeBox.hidden = false;
+      } catch (_) {}
+    });
+
+    modal.querySelector('#btnCancelFirstTotp')?.addEventListener('click', () => {
+      modal.remove();
+      renderLoginOverlay();
+    });
+
+    modal.querySelector('#apexFirstTotpForm')?.addEventListener('submit', async e => {
+      e.preventDefault();
+      errBox.hidden = true;
+      noticeBox.hidden = true;
+      submitBtn.disabled = true;
+      submitBtn.textContent = 'กำลังยืนยันและผูกแอป...';
+
+      try {
+        const res = await fetch('/api/auth/totp/enroll-first-login', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            identifier,
+            totp_code: codeInput.value.trim(),
+            pre_auth_token: preAuthToken,
+            remember_device: Boolean(remChk?.checked),
+            trust_days: daysSel ? Number(daysSel.value) : tdDefaultDays
+          })
+        });
+        const out = await res.json();
+        if (!res.ok) {
+          errBox.textContent = out.message || 'รหัส Google Authenticator ไม่ถูกต้อง';
+          errBox.hidden = false;
+          submitBtn.disabled = false;
+          submitBtn.textContent = 'ยืนยันผูก Google Authenticator และเข้าสู่ระบบ →';
+          return;
+        }
+        modal.remove();
+        if (out.must_change_password) {
+          renderForcedPasswordChangeModal(out.user, out.password_days_left, onDone, { forced: true });
+          return;
+        }
+        if (typeof onDone === 'function') onDone();
+      } catch (_) {
+        errBox.textContent = 'เกิดข้อผิดพลาดในการเชื่อมต่อเซิร์ฟเวอร์';
+        errBox.hidden = false;
+        submitBtn.disabled = false;
+        submitBtn.textContent = 'ยืนยันผูก Google Authenticator และเข้าสู่ระบบ →';
       }
     });
   }
@@ -1559,6 +1761,11 @@
   // 2. TOP SECURITY BAR & SIDEBAR SETTINGS MENU (#v-settings)
   // ==========================================================================
   function openSettingsView() {
+    if (!isStrictAdminUser(sessionInfo?.user)) {
+      const existing = document.getElementById('v-settings');
+      if (existing) existing.hidden = true;
+      return;
+    }
     const main = document.querySelector('main.main');
     if (!main) return;
 
@@ -1592,8 +1799,10 @@
     const nav = document.querySelector('nav.views');
     const main = document.querySelector('main.main');
 
-    // 2.1 Add "⚙️ ตั้งค่าระบบ (SSO)" to Left Sidebar Navigation
-    if (nav && !document.getElementById('apex-nav-settings-btn')) {
+    // 2.1 Add "⚙️ ตั้งค่าระบบ (SSO)" to Left Sidebar Navigation (Admin / Super Admin ONLY — CIAM v2.20.0 §17.1)
+    const isAdmin = isStrictAdminUser(sessionInfo?.user);
+    const existingNavBtn = document.getElementById('apex-nav-settings-btn');
+    if (nav && isAdmin && !existingNavBtn) {
       const btn = document.createElement('button');
       btn.type = 'button';
       btn.id = 'apex-nav-settings-btn';
@@ -1621,6 +1830,8 @@
           btn.removeAttribute('aria-current');
         }
       });
+    } else if (!isAdmin && existingNavBtn) {
+      existingNavBtn.remove();
     }
 
     // 2.2 Add Top Security & Session Bar at the top of <main>
@@ -1653,7 +1864,7 @@
       <div class="apex-topbar-right">
         ${isLocalAuth ? '<button type="button" class="btn sm" id="btnTopSecurity2fa">🛡️ 2FA &amp; อุปกรณ์</button>' : ''}
         ${isLocalAuth ? '<button type="button" class="btn sm" id="btnTopChangePassword">🔑 เปลี่ยนรหัสผ่าน</button>' : ''}
-        <button type="button" class="btn sm primary" id="btnTopOpenSettings">⚙️ ตั้งค่าระบบ & SSO</button>
+        ${isStrictAdminUser(u) ? '<button type="button" class="btn sm primary" id="btnTopOpenSettings">⚙️ ตั้งค่าระบบ & SSO</button>' : ''}
         <button type="button" class="btn sm" id="btnTopLogout">🚪 ออกจากระบบ (Logout)</button>
       </div>
     `;
@@ -1718,7 +1929,7 @@
     container.innerHTML = `
       <div class="phead">
         <div>
-          <h2>⚙️ ตั้งค่าระบบ & ความปลอดภัย (System Settings & Central IAM v${esc(s.framework_version || '2.19.0')})</h2>
+          <h2>⚙️ ตั้งค่าระบบ & ความปลอดภัย (System Settings & Central IAM v${esc(s.framework_version || '2.20.0')})</h2>
           <div class="meta">
             บริหารจัดการการเชื่อมต่อ Window Asia Central IAM (SSO), รหัสผ่านผู้ดูแลระบบ, Idle Timeout, AI Copilot และตรวจสอบ Audit Log ตามมาตรฐาน ISO/IEC 27001:2022
           </div>
@@ -1817,6 +2028,10 @@
               <label class="apex-chk apex-span-full" style="margin-top:4px">
                 <input type="checkbox" name="ciam_enabled" ${s.ciam_enabled ? 'checked' : ''}>
                 <strong>เปิดใช้งานการล็อกอินผ่าน Central IAM SSO เป็นหลัก (Redirect ไปยัง ciam.windowasia.com)</strong>
+              </label>
+              <label class="apex-chk apex-span-full">
+                <input type="checkbox" name="ciam_log_ingest_enabled" ${s.ciam_log_ingest_enabled !== false ? 'checked' : ''}>
+                <strong>ส่ง Security Audit Logs ไปยัง Central IAM อัตโนมัติ (Non-blocking <code>/api/v1/logs/ingest</code>)</strong>
               </label>
             </div>
           </div>
@@ -1929,6 +2144,10 @@
                 <input type="checkbox" name="login_otp_external" ${s.login_otp_external ? 'checked' : ''}>
                 <strong>บังคับตรวจ 2FA (TOTP Authenticator / Email OTP) เมื่อผู้รับเหมา/ลูกค้า (External) เข้าสู่ระบบ</strong>
               </label>
+              <label class="apex-chk">
+                <input type="checkbox" name="require_totp_first_login" ${s.require_totp_first_login !== false ? 'checked' : ''}>
+                <strong>บังคับผูก Google Authenticator (TOTP) ระหว่างเข้าสู่ระบบครั้งแรกสำหรับบัญชีที่ต้องใช้ 2FA</strong>
+              </label>
               <div class="apex-td-row">
                 <label class="apex-chk">
                   <input type="checkbox" name="trusted_device_enabled" ${s.trusted_device_enabled === true ? 'checked' : ''}>
@@ -1952,43 +2171,87 @@
       </form>
 
       <div class="card" style="margin-top:14px">
-        <div class="card-head">
+        <div class="card-head" style="flex-wrap:wrap;gap:10px">
           <div>
-            <h2>📜 ประวัติความปลอดภัยและการเข้าใช้งาน (ISO/IEC 27001:2022 Audit Trail — <code>transaction_logs</code>)</h2>
-            <span class="sub">บันทึกเหตุการณ์ SSO-01..SSO-04, CFG-01, SYNC-01, BG-01..BG-02 และ DATA-DELETE</span>
+            <h2>📜 ประวัติความปลอดภัยและการเข้าใช้งาน (Expandable Audit Log Explorer — <code>transaction_logs</code>)</h2>
+            <span class="sub">Windows-Aligned Numeric Event IDs (4624/4625/4634/4647/4719/4720–4740) &amp; CIAM 5101–5603 · คลิกแถวเพื่อดูรายละเอียด</span>
           </div>
-          <button type="button" class="btn sm" id="btnRefreshAuditLogs">🔄 รีเฟรชประวัติ</button>
+          <div class="row" style="gap:6px;flex-wrap:wrap">
+            <a class="btn sm" href="/api/v1/audit-logs/export?format=csv&${esc(buildAuditExportQuery())}" download>📥 CSV</a>
+            <a class="btn sm" href="/api/v1/audit-logs/export?format=json&${esc(buildAuditExportQuery())}" download>📥 JSON (ECS)</a>
+            <a class="btn sm" href="/api/v1/audit-logs/export?format=cef&${esc(buildAuditExportQuery())}" download>📥 CEF</a>
+            <button type="button" class="btn sm" id="btnRefreshAuditLogs">🔄 รีเฟรช</button>
+          </div>
         </div>
-        <div class="tablewrap" style="margin-top:10px;max-height:360px;overflow-y:auto">
+        <div class="row" style="gap:8px;flex-wrap:wrap;margin-top:10px">
+          <input type="number" id="fltAuditEventId" value="${esc(auditFilters.event_id)}" placeholder="Event ID (เช่น 4624)" style="width:150px">
+          <select id="fltAuditCategory">
+            <option value="">หมวดหมู่ทั้งหมด</option>
+            ${['AUTH', 'POLICY', 'IDENTITY', 'SYNC', 'SYSTEM_ALERT', 'SPOKE_APP']
+              .map(c => `<option value="${c}" ${auditFilters.category === c ? 'selected' : ''}>${c}</option>`)
+              .join('')}
+          </select>
+          <select id="fltAuditSeverity">
+            <option value="">ระดับทั้งหมด</option>
+            ${['INFO', 'LOW', 'MEDIUM', 'HIGH', 'CRITICAL']
+              .map(v => `<option value="${v}" ${auditFilters.severity === v ? 'selected' : ''}>${v}</option>`)
+              .join('')}
+          </select>
+          <select id="fltAuditStatus">
+            <option value="">สถานะทั้งหมด</option>
+            ${['SUCCESS', 'FAILED', 'WARNING', 'INFO']
+              .map(st => `<option value="${st}" ${auditFilters.status === st ? 'selected' : ''}>${st}</option>`)
+              .join('')}
+          </select>
+          <input type="text" id="fltAuditSearch" value="${esc(auditFilters.search)}" placeholder="ค้นหาผู้ใช้, IP, รหัส, รายละเอียด..." style="flex:1;min-width:180px">
+          <button type="button" class="btn sm primary" id="btnApplyAuditFilters">🔍 กรอง</button>
+        </div>
+        <div class="tablewrap" style="margin-top:10px;max-height:420px;overflow-y:auto">
           <table>
             <thead>
               <tr>
+                <th style="width:28px"></th>
                 <th>วัน-เวลา</th>
-                <th>รหัสเหตุการณ์</th>
+                <th>Event ID</th>
+                <th>รหัส</th>
+                <th>หมวด / ระดับ</th>
                 <th>ผู้กระทำ (Actor)</th>
-                <th>บทบาท</th>
                 <th>IP Address</th>
                 <th>เป้าหมาย (Resource)</th>
-                <th>รายละเอียด</th>
               </tr>
             </thead>
             <tbody>
               ${
                 auditLogs.length
                   ? auditLogs
-                      .map(
-                        l => `<tr>
-                    <td class="mono">${new Date(l.created_at).toLocaleString('th-TH')}</td>
-                    <td><span class="pill ${String(l.event_code).includes('04') || String(l.event_code).includes('02') || String(l.event_code).includes('DENY') ? 'bad' : String(l.event_code).startsWith('BG') ? 'warn' : 'acc'} mono">${l.event_code}</span></td>
-                    <td>${l.actor_id || '–'} ${l.actor_email ? `<span class="sub2">${l.actor_email}</span>` : ''}</td>
-                    <td>${l.actor_role || '–'}</td>
-                    <td class="mono">${l.ip_address || '–'}</td>
-                    <td class="mono">${l.target_resource || '–'}</td>
-                    <td class="mono" style="font-size:11.5px">${JSON.stringify(l.details || {})}</td>
-                  </tr>`
-                      )
+                      .map((l, idx) => {
+                        const sev = String(l.severity || 'INFO').toUpperCase();
+                        const sevCls = sev === 'CRITICAL' || sev === 'HIGH' ? 'bad' : sev === 'MEDIUM' ? 'warn' : 'acc';
+                        const evId = l.event_id || 5603;
+                        const detailJson = esc(JSON.stringify(l.details || {}, null, 2));
+                        return `<tr class="apex-audit-row" data-audit-idx="${idx}" style="cursor:pointer">
+                          <td class="mono" data-audit-arrow="${idx}">▸</td>
+                          <td class="mono">${new Date(l.created_at).toLocaleString('th-TH')}</td>
+                          <td><span class="pill ${sevCls} mono">${esc(evId)}</span></td>
+                          <td><span class="pill mono">${esc(l.event_code || '–')}</span></td>
+                          <td style="font-size:11.5px">${esc(l.category || 'SPOKE_APP')} · <strong>${esc(sev)}</strong></td>
+                          <td>${esc(l.actor_id || '–')} ${l.actor_email ? `<span class="sub2">${esc(l.actor_email)}</span>` : ''}</td>
+                          <td class="mono">${esc(l.ip_address || '–')}</td>
+                          <td class="mono">${esc(l.target_resource || '–')}</td>
+                        </tr>
+                        <tr class="apex-audit-detail-row" data-audit-detail="${idx}" hidden>
+                          <td colspan="8" style="background:rgba(15,23,42,0.04);padding:10px 14px">
+                            <div style="font-size:11.5px;margin-bottom:6px">
+                              <strong>External Event ID:</strong> <code>${esc(l.external_event_id || '–')}</code> ·
+                              <strong>Status:</strong> <code>${esc(l.status || 'SUCCESS')}</code> ·
+                              <strong>Role:</strong> <code>${esc(l.actor_role || '–')}</code>
+                            </div>
+                            <pre class="mono" style="margin:0;font-size:11px;white-space:pre-wrap;word-break:break-word">${detailJson}</pre>
+                          </td>
+                        </tr>`;
+                      })
                       .join('')
-                  : '<tr><td colspan="7" class="empty">ยังไม่มีรายการบันทึก Audit Log</td></tr>'
+                  : '<tr><td colspan="8" class="empty">ยังไม่มีรายการบันทึก Audit Log ที่ตรงกับเงื่อนไข</td></tr>'
               }
             </tbody>
           </table>
@@ -2003,6 +2266,7 @@
       const body = Object.fromEntries(fd.entries());
       [
         'ciam_enabled',
+        'ciam_log_ingest_enabled',
         'require_login',
         'ai_copilot_enabled',
         'telegram_enabled',
@@ -2011,6 +2275,7 @@
         'telegram_notify_security_alert',
         'email_enabled',
         'login_otp_external',
+        'require_totp_first_login',
         'trusted_device_enabled'
       ].forEach(k => {
         body[k] = Boolean(form.querySelector(`[name=${k}]`)?.checked);
@@ -2110,6 +2375,30 @@
     container.querySelector('#btnRefreshAuditLogs')?.addEventListener('click', async () => {
       await renderFullSettingsPage(container);
     });
+
+    container.querySelector('#btnApplyAuditFilters')?.addEventListener('click', async () => {
+      auditFilters = {
+        event_id: container.querySelector('#fltAuditEventId')?.value?.trim() || '',
+        category: container.querySelector('#fltAuditCategory')?.value || '',
+        severity: container.querySelector('#fltAuditSeverity')?.value || '',
+        status: container.querySelector('#fltAuditStatus')?.value || '',
+        search: container.querySelector('#fltAuditSearch')?.value?.trim() || ''
+      };
+      await renderFullSettingsPage(container);
+    });
+
+    container.querySelectorAll('.apex-audit-row').forEach(row => {
+      row.addEventListener('click', () => {
+        const idx = row.getAttribute('data-audit-idx');
+        const detailRow = container.querySelector(`[data-audit-detail="${idx}"]`);
+        const arrow = container.querySelector(`[data-audit-arrow="${idx}"]`);
+        if (detailRow) {
+          const nextHidden = !detailRow.hidden;
+          detailRow.hidden = nextHidden;
+          if (arrow) arrow.textContent = nextHidden ? '▸' : '▾';
+        }
+      });
+    });
   }
 
   function renderSafeMarkdownHtml(mdText) {
@@ -2185,7 +2474,7 @@
         container.innerHTML = `
           <div class="phead">
             <div>
-              <h2>📐 System Blueprint (Docs-as-Code · CIAM v${esc(data.framework_version || '2.19.0')})</h2>
+              <h2>📐 System Blueprint (Docs-as-Code · CIAM v${esc(data.framework_version || '2.20.0')})</h2>
               <div class="meta">อัปเดตล่าสุด: ${data.last_updated_at ? new Date(data.last_updated_at).toLocaleString('th-TH') : '–'} · ${sections.length} หมวดเอกสาร (Zero Secrets)</div>
             </div>
             <div class="row">
