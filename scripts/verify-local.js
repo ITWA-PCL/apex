@@ -2897,7 +2897,135 @@ async function runVerification() {
       }
     }
 
-    console.log(' [OK] Forced First-Login Google Authenticator (Existing Email OTP Gate + Invite Onboarding + %20 URI + Trusted-Device Revoke + Admin 2FA) verified');
+    // 16h. External Account Safe Delete + Active-Project Guard + Transaction Evidence Preservation
+    const prevProjAct = await db.getDoc('projects', 'P_EXT_ACT');
+    const prevProjDone = await db.getDoc('projects', 'P_EXT_DONE');
+    const prevOpAct = await db.getDoc('openings', 'P_EXT_ACT-A-01-W-001');
+    const prevNcrDel = await db.getDoc('ncrs', 'NCR_EXT_DELTEST');
+    try {
+      await db.setDoc('projects', 'P_EXT_ACT', { id: 'P_EXT_ACT', code: 'P_EXT_ACT', name: 'Active Ext Project' }, 'admin');
+      await db.setDoc('openings', 'P_EXT_ACT-A-01-W-001', { id: 'P_EXT_ACT-A-01-W-001', code: 'P_EXT_ACT-A-01-W-001', project: 'P_EXT_ACT', stage: 3 }, 'admin');
+      await db.setDoc('projects', 'P_EXT_DONE', { id: 'P_EXT_DONE', code: 'P_EXT_DONE', name: 'Closed Ext Project', closedAt: '2026-10-01' }, 'admin');
+
+      const delExtCreate = await invokeCollectionsRoute('POST', '/api/v1/db/users', 'admin', {
+        name: 'External Delete Candidate',
+        username: 'ext.deltest',
+        email: 'deltest@contractor.co.th',
+        role: 'contractor',
+        kind: 'external',
+        company: 'DelTest Co',
+        team: 'T01',
+        projects: ['P_EXT_ACT'],
+        use_ad_auth: false,
+        password: 'DelTestPass!2026',
+        active: true
+      });
+      assert.strictEqual(delExtCreate.statusCode, 201);
+
+      await db.insertAuditLog({
+        eventCode: 'SSO-01',
+        actorId: 'ext.deltest',
+        actorEmail: 'deltest@contractor.co.th',
+        actorRole: 'contractor',
+        ipAddress: '203.0.113.55',
+        targetResource: '/api/auth/login',
+        details: { auth_method: 'local_credentials', test_marker: 'preserve_me' },
+        skipCiamShip: true
+      });
+      await db.setDoc('ncrs', 'NCR_EXT_DELTEST', {
+        id: 'NCR_EXT_DELTEST',
+        project: 'P_EXT_ACT',
+        opening: 'P_EXT_ACT-A-01-W-001',
+        openedBy: 'ext.deltest',
+        desc: 'Historical NCR evidence'
+      }, 'ext.deltest');
+
+      const strictAdminActor = { id: 'admin', realUserId: 'admin', uid: 'admin', username: 'admin', role: 'admin', email: 'admin@windowasia.com', permissions: ['users'] };
+      const nonAdminActor = { id: 'ext.deltest', realUserId: 'ext.deltest', role: 'contractor', permissions: ['view.proj'] };
+
+      // Active account linked to active project -> 409 active_project_linked
+      const blockedDel = await invokeAuthedCiam16('DELETE', '/api/v1/users/ext.deltest', strictAdminActor);
+      assert.strictEqual(blockedDel.statusCode, 409, 'Active external account linked to active project must be blocked with 409');
+      assert.strictEqual(blockedDel.body.error, 'active_project_linked');
+      assert.ok(blockedDel.body.active_projects.includes('P_EXT_ACT'));
+      assert.ok(await db.getDoc('users', 'ext.deltest'), 'Blocked delete must keep user document');
+
+      // Internal AD user -> 403 external_account_only
+      const internalDel = await invokeAuthedCiam16('DELETE', '/api/v1/users/Patinun.T', strictAdminActor);
+      assert.strictEqual(internalDel.statusCode, 403, 'Internal AD user must not be deletable via external delete endpoint');
+      assert.strictEqual(internalDel.body.error, 'external_account_only');
+
+      // Non-admin -> 403 forbidden
+      const nonAdminDel = await invokeAuthedCiam16('DELETE', '/api/v1/users/ext.deltest', nonAdminActor);
+      assert.strictEqual(nonAdminDel.statusCode, 403, 'Non-admin must be denied external user deletion');
+
+      // Move to completed project -> 200 delete succeeds AND preserves all evidence
+      await db.updateDoc('users', 'ext.deltest', { projects: ['P_EXT_DONE'] }, 'admin');
+      const okDel = await invokeAuthedCiam16('DELETE', '/api/v1/users/ext.deltest', strictAdminActor);
+      assert.strictEqual(okDel.statusCode, 200, 'External account with no active projects must be deletable');
+      assert.strictEqual(okDel.body.evidence_preserved, true);
+      assert.ok(okDel.body.historical_audit_log_count >= 1, 'Must count historical audit logs');
+      assert.ok(okDel.body.historical_business_tx_count >= 1, 'Must count historical business transactions');
+      assert.strictEqual(await db.getDoc('users', 'ext.deltest'), null, 'Deleted user doc must be removed');
+
+      const allLogsAfterDel = await db.getAuditLogs(100);
+      assert.ok(
+        allLogsAfterDel.some(l => l.event_code === 'SSO-01' && l.actor_id === 'ext.deltest' && l.details?.test_marker === 'preserve_me'),
+        'Historical SSO-01 transaction log must remain intact after external user delete'
+      );
+      const delAuditEntry = allLogsAfterDel.find(l => l.event_code === 'USER-DELETE' && l.target_resource === 'users/ext.deltest');
+      assert.ok(delAuditEntry, 'Permanent USER-DELETE audit log must be recorded');
+      assert.strictEqual(delAuditEntry.event_id, 4726, 'USER-DELETE must map to Windows Event ID 4726');
+      assert.strictEqual(delAuditEntry.details?.evidence_preserved, true);
+      assert.strictEqual(delAuditEntry.details?.deleted_account_snapshot?.username, 'ext.deltest');
+      assert.strictEqual(delAuditEntry.details?.deleted_account_snapshot?.password_hash, undefined);
+      assert.strictEqual(delAuditEntry.details?.deleted_account_snapshot?.totp_secret_enc, undefined);
+      assert.ok(await db.getDoc('ncrs', 'NCR_EXT_DELTEST'), 'Historical business NCR doc must remain intact after external user delete');
+
+      // Suspended external user assigned to active project -> 200 delete allowed
+      await invokeCollectionsRoute('POST', '/api/v1/db/users', 'admin', {
+        name: 'Suspended External User',
+        username: 'ext.delsusp',
+        email: 'delsusp@contractor.co.th',
+        role: 'contractor',
+        kind: 'external',
+        company: 'DelTest Co',
+        team: 'T01',
+        projects: ['P_EXT_ACT'],
+        use_ad_auth: false,
+        password: 'DelSuspPass!2026',
+        active: false
+      });
+      const suspDel = await invokeAuthedCiam16('DELETE', '/api/v1/users/ext.delsusp', strictAdminActor);
+      assert.strictEqual(suspDel.statusCode, 200, 'Suspended external account must be deletable');
+      assert.strictEqual(await db.getDoc('users', 'ext.delsusp'), null);
+      const suspAudit = (await db.getAuditLogs(20)).find(l => l.event_code === 'USER-DELETE' && l.target_resource === 'users/ext.delsusp');
+      assert.strictEqual(suspAudit?.details?.deletion_eligibility, 'account_suspended');
+
+      // 16i. Zero DB Engine Disclosure on /api/auth/session for unauthenticated & non-admin callers
+      const unauthSess16 = await invokeCiamReq('GET', '/api/auth/session');
+      assert.strictEqual(unauthSess16.statusCode, 200);
+      assert.strictEqual(unauthSess16.body.database_mode, undefined, 'Unauthenticated /api/auth/session must NOT disclose database_mode');
+
+      const nonAdminSess16 = await invokeAuthedCiam16('GET', '/api/auth/session', nonAdminActor);
+      assert.strictEqual(nonAdminSess16.statusCode, 200);
+      assert.strictEqual(nonAdminSess16.body.database_mode, undefined, 'Non-admin /api/auth/session must NOT disclose database_mode');
+
+      const adminSess16 = await invokeAuthedCiam16('GET', '/api/auth/session', strictAdminActor);
+      assert.strictEqual(adminSess16.statusCode, 200);
+      assert.ok(adminSess16.body.database_mode === 'postgresql' || adminSess16.body.database_mode === 'local-fallback', 'Strict admin /api/auth/session must still include database_mode');
+    } finally {
+      if (prevProjAct) await db.setDoc('projects', 'P_EXT_ACT', prevProjAct, 'admin');
+      else await db.deleteDoc('projects', 'P_EXT_ACT').catch(() => {});
+      if (prevProjDone) await db.setDoc('projects', 'P_EXT_DONE', prevProjDone, 'admin');
+      else await db.deleteDoc('projects', 'P_EXT_DONE').catch(() => {});
+      if (prevOpAct) await db.setDoc('openings', 'P_EXT_ACT-A-01-W-001', prevOpAct, 'admin');
+      else await db.deleteDoc('openings', 'P_EXT_ACT-A-01-W-001').catch(() => {});
+      if (prevNcrDel) await db.setDoc('ncrs', 'NCR_EXT_DELTEST', prevNcrDel, 'admin');
+      else await db.deleteDoc('ncrs', 'NCR_EXT_DELTEST').catch(() => {});
+    }
+
+    console.log(' [OK] Forced First-Login Google Authenticator (Existing Email OTP Gate + Invite Onboarding + %20 URI + Trusted-Device Revoke + Admin 2FA + Safe External Delete + Zero DB Leakage) verified');
   } finally {
     await db.updateSystemSettings(
       {
@@ -3103,7 +3231,11 @@ async function runVerification() {
     assert.ok(panelSrc.includes('prompt=login'), 'UI must forward prompt=login after idle timeout');
     assert.ok(panelSrc.includes('apex-audit-detail-row'), 'UI must render expandable audit detail rows');
     assert.ok(panelSrc.includes('/api/v1/audit-logs/export'), 'UI must expose audit export links');
-    assert.ok(panelSrc.includes('apex-login-link-btn'), 'UI must render inline first-time registration link');
+    assert.strictEqual(panelSrc.includes('btnOpenFirstTimeRegister'), false, 'Login screen must NOT show manual registration link clutter');
+    assert.strictEqual(panelSrc.includes('DB: ${'), false, 'Login screen must NOT disclose database engine');
+    assert.strictEqual(panelSrc.includes('btnCopyFirstTotpKey'), false, 'First-login TOTP modal must NOT show manual Secret Key step');
+    assert.strictEqual(panelSrc.includes('btnCopyTotpKey'), false, 'Self-service TOTP setup must NOT show manual Secret Key step');
+    assert.ok(panelSrc.includes('data-udel-ext'), 'UI must inject external user delete button');
 
     console.log(' [OK] CIAM v2.20.0 (Admin-Only Settings, Windows Event IDs, Log Ingestion, SIEM Export & OWASP API Top 10) verified');
   } finally {

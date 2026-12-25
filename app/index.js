@@ -36,15 +36,27 @@ app.use(resolveRequestUser);
 app.use(enforceApiAuthentication);
 app.use('/api', enforceApiAuthentication);
 
-// 4. Health Check Endpoint (Used by Docker & Load Balancers — zero user info leakage)
+// 4. Health Check Endpoint (Used by Docker & Load Balancers — zero user/DB info leakage externally)
 app.get('/api/health', async (req, res) => {
   const settings = await db.getSystemSettings();
+  const remoteAddr = String(req.socket?.remoteAddress || '');
+  const isLocalHealthProbe =
+    !req.headers?.['x-forwarded-for'] &&
+    ['127.0.0.1', '::1', '::ffff:127.0.0.1'].includes(remoteAddr);
+  const isAdminHealth = Boolean(
+    req.apexAuthenticated &&
+      ['admin', 'super_admin'].includes(String(req.apexUser?.role || '').toLowerCase()) &&
+      Array.isArray(req.apexUser?.permissions) &&
+      req.apexUser.permissions.includes('users')
+  );
   res.json({
     status: 'ok',
     service: 'apex',
     version: '1.1.0',
     domain: settings.app_domain || 'https://apex.windowasia.com',
-    database: db.isUsingPostgres() ? 'postgresql' : 'local-fallback',
+    ...(isLocalHealthProbe || isAdminHealth
+      ? { database: db.isUsingPostgres() ? 'postgresql' : 'local-fallback' }
+      : {}),
     ciam_v2_9_0: true,
     ciam_v2_16_0: true,
     ciam_v2_19_0: true,

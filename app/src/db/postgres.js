@@ -766,6 +766,47 @@ async function getAuditLogs(limitOrOptions = 100) {
     .slice(0, safeLimit);
 }
 
+async function countUserAuditLogs(identifiers = [], targetResources = []) {
+  const keys = Array.from(
+    new Set(
+      (Array.isArray(identifiers) ? identifiers : [identifiers])
+        .filter(Boolean)
+        .map(v => String(v).trim().toLowerCase())
+    )
+  );
+  const resKeys = Array.from(
+    new Set(
+      (Array.isArray(targetResources) ? targetResources : [targetResources])
+        .filter(Boolean)
+        .map(v => String(v).trim().toLowerCase())
+    )
+  );
+  if (!keys.length && !resKeys.length) return 0;
+
+  if (usePostgres) {
+    const res = await pool.query(
+      `SELECT COUNT(*)::int AS cnt
+       FROM transaction_logs
+       WHERE LOWER(COALESCE(actor_id,'')) = ANY($1::text[])
+          OR LOWER(COALESCE(actor_email,'')) = ANY($1::text[])
+          OR LOWER(COALESCE(target_resource,'')) = ANY($2::text[])`,
+      [keys, resKeys]
+    );
+    return Number(res.rows[0]?.cnt || 0);
+  }
+
+  return memoryStore.transaction_logs.filter(row => {
+    const aId = String(row.actor_id || '').trim().toLowerCase();
+    const aEmail = String(row.actor_email || '').trim().toLowerCase();
+    const tRes = String(row.target_resource || '').trim().toLowerCase();
+    return (
+      (aId && keys.includes(aId)) ||
+      (aEmail && keys.includes(aEmail)) ||
+      (tRes && resKeys.includes(tRes))
+    );
+  }).length;
+}
+
 function isUsingPostgres() {
   return usePostgres;
 }
@@ -1237,6 +1278,7 @@ module.exports = {
   invalidateSettingsCache,
   insertAuditLog,
   getAuditLogs,
+  countUserAuditLogs,
   saveSession,
   getSession,
   touchSessionActivity,
