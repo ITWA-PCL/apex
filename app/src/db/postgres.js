@@ -606,7 +606,7 @@ async function insertAuditLog({
   severity,
   status,
   skipCiamShip = false
-}) {
+}, queryClient = null) {
   const safeIp = String(ipAddress || '').trim() || '127.0.0.1 (SYSTEM)';
   const safeDetails = redactSensitiveDetails(details || {});
   const tax = resolveAuditTaxonomy(eventCode, safeDetails, {
@@ -636,7 +636,7 @@ async function insertAuditLog({
   };
 
   if (usePostgres) {
-    const res = await pool.query(
+    const res = await (queryClient || pool).query(
       `INSERT INTO transaction_logs
        (event_code, event_id, category, severity, status, external_event_id, actor_id, actor_email, actor_role, ip_address, target_resource, details, created_at)
        VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12::jsonb, NOW())
@@ -764,6 +764,47 @@ async function getAuditLogs(limitOrOptions = 100) {
       return true;
     })
     .slice(0, safeLimit);
+}
+
+// Delete only the exact reviewed user document and preserve the audit snapshot atomically in PostgreSQL.
+async function deleteExternalUserWithAudit(expectedUser, auditEvent) {
+  if (!expectedUser?.id || auditEvent?.eventCode !== 'USER-DELETE') {
+    throw new Error('Invalid external user deletion request');
+  }
+  const id = String(expectedUser.id);
+  if (usePostgres) {
+    const client = await pool.connect();
+    let savedRow;
+    try {
+      await client.query('BEGIN');
+      const result = await client.query(
+        "DELETE FROM apex_documents WHERE collection = 'users' AND doc_id = $1 AND (data - 'id') = ($2::jsonb - 'id')",
+        [id, JSON.stringify(expectedUser)]
+      );
+      if (result.rowCount !== 1) {
+        await client.query('ROLLBACK');
+        return false;
+      }
+      savedRow = await insertAuditLog({ ...auditEvent, skipCiamShip: true }, client);
+      await client.query('COMMIT');
+    } catch (err) {
+      await client.query('ROLLBACK');
+      throw err;
+    } finally {
+      client.release();
+    }
+    if (!auditEvent.skipCiamShip) {
+      logShipper.enqueueLogShipToCiam(savedRow, () => getSystemSettings());
+    }
+    return true;
+  }
+
+  // Local verification store: require the same document and successful audit first.
+  const existing = await getDoc('users', id);
+  if (!existing || !require('util').isDeepStrictEqual(existing, expectedUser)) return false;
+  await insertAuditLog(auditEvent);
+  await deleteDoc('users', id);
+  return true;
 }
 
 async function countUserAuditLogs(identifiers = [], targetResources = []) {
@@ -1279,6 +1320,7 @@ module.exports = {
   insertAuditLog,
   getAuditLogs,
   countUserAuditLogs,
+  deleteExternalUserWithAudit,
   saveSession,
   getSession,
   touchSessionActivity,
