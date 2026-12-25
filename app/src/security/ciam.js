@@ -276,6 +276,13 @@ function isAdManagedAccount(userRecord) {
   return userRecord.use_ad_auth === true || userRecord.use_ad_auth === undefined;
 }
 
+function hasVerifiedPasswordSource(userRecord, settings) {
+  return Boolean(
+    userRecord &&
+      (userRecord.password_hash || (isPrimaryAdminUser(userRecord) && settings?.admin_password_hash))
+  );
+}
+
 function buildAuthUserProfile(userRecord, isAdUser) {
   const hasTotp = Boolean(userRecord.totp_enabled && userRecord.totp_secret_enc);
   return {
@@ -1436,9 +1443,10 @@ router.post('/api/auth/otp/request', authRateLimiter, async (req, res) => {
         });
       }
     } else {
+      const s = await db.getSystemSettings();
       const suppliedPreAuthToken = getPreAuthChallengeToken(req);
       const pwdVerifiedOk =
-        Boolean(userRecord.password_hash) &&
+        hasVerifiedPasswordSource(userRecord, s) &&
         Boolean(userRecord.otp_challenge_token_hash) &&
         Boolean(suppliedPreAuthToken) &&
         userRecord.otp_password_verified_until &&
@@ -1803,7 +1811,7 @@ router.post('/api/auth/otp/verify', authRateLimiter, async (req, res) => {
 
     const suppliedPreAuthToken = getPreAuthChallengeToken(req);
     const pwdVerifiedOk =
-      Boolean(userRecord.password_hash) &&
+      hasVerifiedPasswordSource(userRecord, s) &&
       Boolean(userRecord.otp_challenge_token_hash) &&
       Boolean(suppliedPreAuthToken) &&
       userRecord.otp_password_verified_until &&
@@ -2127,7 +2135,7 @@ router.post('/api/auth/totp/enroll-first-login', authRateLimiter, async (req, re
 
     const suppliedPreAuthToken = getPreAuthChallengeToken(req);
     const pwdVerifiedOk =
-      Boolean(userRecord.password_hash) &&
+      hasVerifiedPasswordSource(userRecord, s) &&
       Boolean(userRecord.otp_challenge_token_hash) &&
       Boolean(suppliedPreAuthToken) &&
       userRecord.otp_password_verified_until &&
@@ -2326,6 +2334,8 @@ router.get('/api/auth/2fa/status', async (req, res) => {
 
     res.json({
       status: 'ok',
+      username: userRecord.username || userRecord.id,
+      name: userRecord.name || userRecord.id,
       use_ad_auth: isAdUser,
       otp_enabled: Boolean(userRecord.otp_enabled),
       totp_enabled: hasTotp,
@@ -2396,6 +2406,9 @@ router.post('/api/auth/totp/verify-setup', async (req, res) => {
       });
     }
 
+    // Do not activate the new TOTP secret if revocation fails.
+    await db.deleteUserTrustedDevices([userRecord.id, userRecord.uid, userRecord.username, userRecord.email]);
+
     const nowIso = new Date().toISOString();
     await db.updateDoc(
       'users',
@@ -2412,6 +2425,8 @@ router.post('/api/auth/totp/verify-setup', async (req, res) => {
       userRecord.id
     );
 
+    res.setHeader('Set-Cookie', clearTrustedDeviceCookie(req));
+
     await db.insertAuditLog({
       eventCode: 'TOTP-ENROLL',
       actorId: userRecord.id,
@@ -2419,7 +2434,7 @@ router.post('/api/auth/totp/verify-setup', async (req, res) => {
       actorRole: userRecord.role,
       ipAddress: getClientIp(req),
       targetResource: `users/${userRecord.id}`,
-      details: { username: userRecord.username || userRecord.id, preferred_2fa_method: 'totp' }
+      details: { username: userRecord.username || userRecord.id, preferred_2fa_method: 'totp', trusted_devices_revoked: true }
     });
 
     res.json({
@@ -2427,6 +2442,7 @@ router.post('/api/auth/totp/verify-setup', async (req, res) => {
       totp_enabled: true,
       preferred_2fa_method: 'totp',
       totp_enrolled_at: nowIso,
+      trusted_devices_revoked: true,
       message: 'ผูกแอป Authenticator (TOTP) เรียบร้อยแล้ว และตั้งเป็นช่องทาง 2FA หลักของคุณ'
     });
   } catch (err) {
