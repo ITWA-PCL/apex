@@ -2801,6 +2801,24 @@ async function runVerification() {
     const setupTotpRes = await invokeAuthedCiam16('POST', '/api/auth/totp/setup', tdUserActor);
     assert.strictEqual(setupTotpRes.statusCode, 200);
     const verifyTotpCode = totpSec16.generateTotpCode(setupTotpRes.body.manual_secret.replace(/\s+/g, ''));
+    const beforeFailedRevoke = await db.getDoc('users', tdUser.id);
+    const originalDeleteTrustedDevices = db.deleteUserTrustedDevices;
+    try {
+      db.deleteUserTrustedDevices = async () => { throw new Error('simulated trusted-device revocation failure'); };
+      const failedRevokeRes = await invokeAuthedCiam16(
+        'POST',
+        '/api/auth/totp/verify-setup',
+        tdUserActor,
+        { totp_code: verifyTotpCode }
+      );
+      assert.strictEqual(failedRevokeRes.statusCode, 500, 'Revocation failure must reject TOTP setup');
+      assert.notStrictEqual(failedRevokeRes.body.trusted_devices_revoked, true);
+      const afterFailedRevoke = await db.getDoc('users', tdUser.id);
+      assert.strictEqual(afterFailedRevoke.totp_secret_enc, beforeFailedRevoke.totp_secret_enc, 'Failed revocation must not activate the new secret');
+      assert.strictEqual(afterFailedRevoke.totp_pending_secret_enc, beforeFailedRevoke.totp_pending_secret_enc, 'Pending setup must remain available for retry');
+    } finally {
+      db.deleteUserTrustedDevices = originalDeleteTrustedDevices;
+    }
     const verifySetupRes = await invokeAuthedCiam16(
       'POST',
       '/api/auth/totp/verify-setup',
