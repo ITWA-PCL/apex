@@ -2969,6 +2969,19 @@ async function runVerification() {
       assert.strictEqual(staleDelete, false, 'Changed user snapshot must fail closed');
       assert.ok(await db.getDoc('users', 'ext.deltest'), 'Stale snapshot must not delete account');
 
+      // Force a failure during audit serialization; the account must survive.
+      await assert.rejects(
+        db.deleteExternalUserWithAudit(reviewedDeleteUser, {
+          eventCode: 'USER-DELETE',
+          actorId: 'admin',
+          targetResource: 'users/ext.deltest',
+          details: { get fault() { throw new Error('simulated audit persistence failure'); } },
+          skipCiamShip: true
+        }),
+        /simulated audit persistence failure/
+      );
+      assert.ok(await db.getDoc('users', 'ext.deltest'), 'Failed audit must not delete the account');
+
       const origRevokeDelete = db.deleteUserTrustedDevices;
       try {
         db.deleteUserTrustedDevices = async () => { throw new Error('simulated trusted device revoke failure'); };
