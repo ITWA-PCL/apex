@@ -2961,6 +2961,23 @@ async function runVerification() {
 
       // Move to completed project -> 200 delete succeeds AND preserves all evidence
       await db.updateDoc('users', 'ext.deltest', { projects: ['P_EXT_DONE'] }, 'admin');
+      const reviewedDeleteUser = await db.getDoc('users', 'ext.deltest');
+      const staleDelete = await db.deleteExternalUserWithAudit(
+        { ...reviewedDeleteUser, name: 'stale snapshot' },
+        { eventCode: 'USER-DELETE', actorId: 'admin', targetResource: 'users/ext.deltest', skipCiamShip: true }
+      );
+      assert.strictEqual(staleDelete, false, 'Changed user snapshot must fail closed');
+      assert.ok(await db.getDoc('users', 'ext.deltest'), 'Stale snapshot must not delete account');
+
+      const origRevokeDelete = db.deleteUserTrustedDevices;
+      try {
+        db.deleteUserTrustedDevices = async () => { throw new Error('simulated trusted device revoke failure'); };
+        const failedDel = await invokeAuthedCiam16('DELETE', '/api/v1/users/ext.deltest', strictAdminActor);
+        assert.strictEqual(failedDel.statusCode, 500, 'Failed revoke must block external account deletion');
+        assert.ok(await db.getDoc('users', 'ext.deltest'), 'Account must remain if revoke fails');
+      } finally {
+        db.deleteUserTrustedDevices = origRevokeDelete;
+      }
       const okDel = await invokeAuthedCiam16('DELETE', '/api/v1/users/ext.deltest', strictAdminActor);
       assert.strictEqual(okDel.statusCode, 200, 'External account with no active projects must be deletable');
       assert.strictEqual(okDel.body.evidence_preserved, true);
