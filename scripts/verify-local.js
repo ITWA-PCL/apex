@@ -2746,7 +2746,140 @@ async function runVerification() {
     const regLogs = await db.getAuditLogs(20);
     assert.ok(regLogs.some(l => l.event_code === 'TOTP-ENROLL' && l.actor_id === 'ext.regtotp' && l.details?.verified_via === 'registration_invite_otp'));
 
-    console.log(' [OK] Forced First-Login Google Authenticator (Existing Email OTP Gate + Invite Onboarding + %20 URI) verified');
+    // 16f. POST /api/auth/totp/verify-setup revokes pre-existing trusted devices & GET /api/auth/2fa/status returns identity
+    const crypto16 = require('crypto');
+    const tdUser = await db.getDoc('users', 'ext.firsttotp');
+    const tdId = crypto16.randomBytes(16).toString('hex');
+    const tdRawToken = crypto16.randomBytes(32).toString('hex');
+    await db.saveTrustedDevice({
+      deviceId: tdId,
+      userId: tdUser.id,
+      uid: tdUser.uid || tdUser.id,
+      username: tdUser.username || tdUser.id,
+      email: tdUser.email || '',
+      tokenHash: crypto16.createHash('sha256').update(tdRawToken).digest('hex'),
+      deviceLabel: 'Chrome · Windows',
+      userAgent: 'Mozilla/5.0 Chrome',
+      ipAddress: '127.0.0.1',
+      trustDays: 14,
+      expiresAt: Date.now() + 14 * 86400 * 1000
+    });
+    assert.ok((await db.listUserTrustedDevices(tdUser)).length >= 1, 'Pre-existing trusted device must exist before verify-setup');
+
+    const invokeAuthedCiam16 = (method, reqPath, userObj, body = null, extraHeaders = {}) =>
+      new Promise(resolve => {
+        const resHeaders = {};
+        const req = {
+          method,
+          path: reqPath,
+          url: reqPath,
+          originalUrl: reqPath,
+          query: {},
+          headers: { 'x-forwarded-for': '127.0.0.1', host: 'apex.windowasia.com', ...extraHeaders },
+          protocol: 'https',
+          get(h) { return this.headers[String(h).toLowerCase()]; },
+          body: body || {},
+          apexAuthenticated: true,
+          apexUser: userObj
+        };
+        const res = {
+          statusCode: 200,
+          headers: resHeaders,
+          setHeader(k, v) { resHeaders[k] = v; },
+          status(code) { this.statusCode = code; return this; },
+          json(payload) { resolve({ statusCode: this.statusCode, headers: resHeaders, body: payload }); return this; }
+        };
+        ciamRouter.handle(req, res, () => resolve({ statusCode: res.statusCode, headers: resHeaders, body: null }));
+      });
+
+    const tdUserActor = { id: tdUser.id, uid: tdUser.uid || tdUser.id, username: tdUser.username || tdUser.id, role: tdUser.role, email: tdUser.email || '' };
+    const status2faRes = await invokeAuthedCiam16('GET', '/api/auth/2fa/status', tdUserActor);
+    assert.strictEqual(status2faRes.statusCode, 200);
+    assert.strictEqual(status2faRes.body.username, 'ext.firsttotp', 'GET /api/auth/2fa/status must return username');
+    assert.strictEqual(status2faRes.body.name, 'First Login TOTP User', 'GET /api/auth/2fa/status must return name');
+
+    const setupTotpRes = await invokeAuthedCiam16('POST', '/api/auth/totp/setup', tdUserActor);
+    assert.strictEqual(setupTotpRes.statusCode, 200);
+    const verifyTotpCode = totpSec16.generateTotpCode(setupTotpRes.body.manual_secret.replace(/\s+/g, ''));
+    const verifySetupRes = await invokeAuthedCiam16(
+      'POST',
+      '/api/auth/totp/verify-setup',
+      tdUserActor,
+      { totp_code: verifyTotpCode },
+      { cookie: `apex_trusted_device=${tdId}.${tdRawToken}` }
+    );
+    assert.strictEqual(verifySetupRes.statusCode, 200);
+    assert.strictEqual(verifySetupRes.body.trusted_devices_revoked, true, 'verify-setup must report trusted_devices_revoked=true');
+    const clearTdHdr = String(verifySetupRes.headers['Set-Cookie'] || verifySetupRes.headers['set-cookie'] || '');
+    assert.ok(clearTdHdr.includes('apex_trusted_device=;') && clearTdHdr.includes('Max-Age=0'), 'verify-setup must clear apex_trusted_device cookie');
+    assert.strictEqual((await db.listUserTrustedDevices(tdUser)).length, 0, 'verify-setup must delete all trusted_devices for user');
+    const revokeLogs = await db.getAuditLogs(10);
+    assert.ok(revokeLogs.some(l => l.event_code === 'TOTP-ENROLL' && l.actor_id === 'ext.firsttotp' && l.details?.trusted_devices_revoked === true));
+
+    // 16g. Primary admin authenticated via system_settings.admin_password_hash (no users/admin.password_hash) must pass 2FA OTP
+    const origAdminDoc = await db.getDoc('users', 'admin');
+    const origAdminHashSetting = (await db.getSystemSettings()).admin_password_hash || '';
+    try {
+      const testAdminPwd = 'AdminSysSetting!2026';
+      await db.updateSystemSettings(
+        { admin_password_hash: db.hashPassword(testAdminPwd), require_totp_first_login: 'false' },
+        'admin'
+      );
+      await db.updateDoc(
+        'users',
+        'admin',
+        {
+          password_hash: null,
+          otp_enabled: true,
+          totp_enabled: false,
+          totp_secret_enc: null,
+          email: origAdminDoc?.email || 'admin@windowasia.com'
+        },
+        'admin'
+      );
+      const adminChallenge = await invokeCiamReq('POST', '/api/auth/login', {
+        headers: { 'x-forwarded-for': '127.0.0.1' },
+        body: { username: 'admin', password: testAdminPwd, client_elapsed_ms: 1000 }
+      });
+      assert.strictEqual(adminChallenge.statusCode, 200);
+      assert.strictEqual(adminChallenge.body.status, 'otp_required');
+      const adminOtpReq = await invokeCiamReq('POST', '/api/auth/otp/request', {
+        headers: { 'x-forwarded-for': '127.0.0.1' },
+        body: { identifier: 'admin', purpose: 'login_2fa', pre_auth_token: adminChallenge.body.pre_auth_token }
+      });
+      assert.strictEqual(adminOtpReq.statusCode, 200, 'Primary admin using admin_password_hash must pass otp/request');
+      const adminOtp = await notifier.createAndSendOtpChallenge(await db.getDoc('users', 'admin'), 'login_2fa', '127.0.0.1');
+      const adminOtpVerify = await invokeCiamReq('POST', '/api/auth/otp/verify', {
+        headers: { 'x-forwarded-for': '127.0.0.1' },
+        body: { identifier: 'admin', otp_code: adminOtp.otp_code, method: 'email', pre_auth_token: adminChallenge.body.pre_auth_token }
+      });
+      assert.strictEqual(adminOtpVerify.statusCode, 200, 'Primary admin using admin_password_hash must pass otp/verify');
+      assert.ok(/apex_session=[^;]+/.test(String(adminOtpVerify.headers['Set-Cookie'] || adminOtpVerify.headers['set-cookie'] || '')));
+    } finally {
+      await db.updateSystemSettings({ admin_password_hash: origAdminHashSetting, require_totp_first_login: origSettings16.require_totp_first_login || 'true' }, 'admin');
+      if (origAdminDoc) {
+        await db.updateDoc(
+          'users',
+          'admin',
+          {
+            password_hash: origAdminDoc.password_hash ?? null,
+            otp_enabled: origAdminDoc.otp_enabled ?? false,
+            totp_enabled: origAdminDoc.totp_enabled ?? false,
+            totp_secret_enc: origAdminDoc.totp_secret_enc ?? null,
+            otp_code_hash: null,
+            otp_expires_at: null,
+            otp_attempts: 0,
+            otp_purpose: null,
+            otp_password_verified_at: null,
+            otp_password_verified_until: null,
+            otp_challenge_token_hash: null
+          },
+          'admin'
+        );
+      }
+    }
+
+    console.log(' [OK] Forced First-Login Google Authenticator (Existing Email OTP Gate + Invite Onboarding + %20 URI + Trusted-Device Revoke + Admin 2FA) verified');
   } finally {
     await db.updateSystemSettings(
       {
@@ -2952,6 +3085,7 @@ async function runVerification() {
     assert.ok(panelSrc.includes('prompt=login'), 'UI must forward prompt=login after idle timeout');
     assert.ok(panelSrc.includes('apex-audit-detail-row'), 'UI must render expandable audit detail rows');
     assert.ok(panelSrc.includes('/api/v1/audit-logs/export'), 'UI must expose audit export links');
+    assert.ok(panelSrc.includes('apex-login-link-btn'), 'UI must render inline first-time registration link');
 
     console.log(' [OK] CIAM v2.20.0 (Admin-Only Settings, Windows Event IDs, Log Ingestion, SIEM Export & OWASP API Top 10) verified');
   } finally {

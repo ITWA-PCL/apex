@@ -122,22 +122,51 @@
       }
       .apex-sso-btn {
         width: 100%;
-        padding: 12px 16px;
-        border-radius: 10px;
-        border: 1px solid #388bfd;
-        background: linear-gradient(180deg, #2f81f7 0%, #1f6feb 100%);
-        color: #ffffff;
-        font-weight: 600;
-        font-size: 14px;
+        padding: 8px 12px;
+        border-radius: 9px;
+        border: 1px solid rgba(56,139,253,.42);
+        background: rgba(31,111,235,.14);
+        color: #a5d6ff;
+        font-weight: 500;
+        font-size: 12.5px;
         cursor: pointer;
         display: flex;
         align-items: center;
         justify-content: center;
-        gap: 8px;
-        box-shadow: 0 4px 14px rgba(31,111,235,.35);
+        gap: 6px;
+        box-shadow: none;
+        transition: background .15s ease, color .15s ease, border-color .15s ease;
       }
       .apex-sso-btn:hover {
-        filter: brightness(1.08);
+        background: rgba(31,111,235,.24);
+        border-color: rgba(88,166,255,.65);
+        color: #ffffff;
+      }
+      .apex-login-link-row {
+        margin-top: 12px;
+        font-size: 12.5px;
+        color: #8b9bb0;
+        text-align: center;
+        line-height: 1.5;
+        display: flex;
+        align-items: center;
+        justify-content: center;
+        gap: 6px;
+        flex-wrap: wrap;
+      }
+      .apex-login-link-btn {
+        background: transparent;
+        border: none;
+        padding: 0;
+        color: #58a6ff;
+        font-weight: 600;
+        font-size: 12.5px;
+        cursor: pointer;
+        text-decoration: underline;
+        text-underline-offset: 2px;
+      }
+      .apex-login-link-btn:hover {
+        color: #a5d6ff;
       }
       .apex-login-divider {
         display: flex;
@@ -177,16 +206,17 @@
         width: 100%;
         padding: 11px 16px;
         border-radius: 10px;
-        border: 1px solid #30435f;
-        background: #1c293d;
+        border: 1px solid #388bfd;
+        background: linear-gradient(180deg, #2f81f7 0%, #1f6feb 100%);
         color: #ffffff;
         font-weight: 600;
         font-size: 14px;
         cursor: pointer;
         margin-top: 4px;
+        box-shadow: 0 4px 14px rgba(31,111,235,.35);
       }
       .apex-login-submit:hover {
-        background: #253650;
+        filter: brightness(1.08);
       }
       .apex-login-error {
         background: rgba(248,81,73,.15);
@@ -644,7 +674,7 @@
                  <button type="button" class="apex-sso-btn" id="btnLoginCiamSso">
                    🔐 ${ssoBtnLabel}
                  </button>
-                 <div class="apex-login-divider">หรือเข้าสู่ระบบด้วยบัญชีภายในระบบ / Non-AD</div>
+                 <div class="apex-login-divider">หรือเข้าสู่ระบบด้วยชื่อผู้ใช้งาน</div>
                </div>`
             : ''
         }
@@ -657,13 +687,13 @@
           </div>
 
           <label class="apex-login-field" for="username">
-            <span>Username / User ID (สำหรับ AD หรือ Local)</span>
-            <input type="text" name="username" id="username" placeholder="เช่น admin, Patinun.T, Chaiwat.N หรือ contractor01" required autocomplete="username">
+            <span>ชื่อผู้ใช้งาน (Username)</span>
+            <input type="text" name="username" id="username" placeholder="กรอก Username ของคุณ" required autocomplete="username">
           </label>
           <label class="apex-login-field" for="password">
             <span>รหัสผ่าน (Password)</span>
             <div class="apex-pwd-wrap">
-              <input type="password" name="password" id="password" value="" placeholder="กรอกรหัสผ่านของคุณ" required autocomplete="current-password">
+              <input type="password" name="password" id="password" value="" placeholder="กรอกรหัสผ่าน" required autocomplete="current-password">
               <button type="button" class="apex-pwd-toggle" data-pwd-target="password" aria-label="แสดงรหัสผ่าน">👁️</button>
             </div>
           </label>
@@ -672,9 +702,10 @@
           </button>
         </form>
 
-        <button type="button" class="btn sm" id="btnOpenFirstTimeRegister" style="width:100%;margin-top:10px;justify-content:center;background:#162235;color:#cbd5e1;border:1px solid #2b3e57">
-          📝 ลงทะเบียนเข้าใช้งานครั้งแรก / ยืนยันรหัส OTP (สำหรับผู้รับเหมา &amp; บัญชี Local)
-        </button>
+        <div class="apex-login-link-row">
+          <span>ได้รับรหัสเชิญเข้าใช้งานครั้งแรก?</span>
+          <button type="button" class="apex-login-link-btn" id="btnOpenFirstTimeRegister">ลงทะเบียนตั้งรหัสผ่าน</button>
+        </div>
 
         ${
           showSso
@@ -688,7 +719,7 @@
         }
 
         <div class="apex-login-foot">
-          <span>🔒 PKCE (S256) · Inactive Guard (SSO-04)</span>
+          <span>Window Asia · APEX</span>
           <span>DB: ${sessionInfo?.database_mode === 'postgresql' ? 'PostgreSQL 16' : 'Local Store'}</span>
         </div>
       </div>
@@ -1469,6 +1500,19 @@
         <div id="apex2faStatusMsg" style="background:rgba(63,185,80,0.12);border:1px solid rgba(63,185,80,0.45);color:#7ee787;padding:8px 10px;border-radius:8px;font-size:12px;margin-bottom:10px" hidden></div>
         <div id="apex2faStatusErr" class="apex-login-error" hidden></div>
 
+        <div style="font-size:12px;color:#9fb1c6;background:#070d16;border:1px solid #1c2a3d;border-radius:8px;padding:8px 10px;margin-bottom:12px">
+          บัญชีที่กำลังตั้งค่า: <strong style="color:#f0f6fc">${esc(st.name || '')}</strong> (<code>@${esc(st.username || '')}</code>)
+        </div>
+
+        ${
+          devices.some(d => d.is_current)
+            ? `<div class="apex-breakglass-banner" style="margin-bottom:12px">
+                 ℹ️ <strong>เบราว์เซอร์นี้ถูกจดจำไว้เป็นอุปกรณ์ที่เชื่อถือได้ (Trusted Device)</strong><br>
+                 จึงข้ามการถาม 2FA ชั่วคราวเมื่อเข้าสู่ระบบครั้งถัดไป — หากต้องการให้ถามรหัส 2FA ทุกครั้งบนเครื่องนี้ กดปุ่ม <strong>"ยกเลิก"</strong> ในหัวข้อที่ 3 ด้านล่าง
+               </div>`
+            : ''
+        }
+
         ${
           st.account_expires_at
             ? `<div class="apex-breakglass-banner" style="margin-bottom:12px">
@@ -1598,7 +1642,7 @@
           if (!vr.ok) return showErr(vout.message || 'ยืนยัน TOTP ไม่สำเร็จ');
           await fetchSessionInfo();
           await refresh();
-          showOk(vout.message);
+          showOk(`${vout.message || 'ผูกแอป Authenticator สำเร็จ'} (ระบบล้างรายการอุปกรณ์ที่เชื่อถือได้เดิมแล้ว เพื่อบังคับถามรหัส Google Authenticator ในการล็อกอินครั้งถัดไป)`);
         });
       });
 
@@ -2599,8 +2643,8 @@
               <strong id="apexIdleCountdown" style="color:#ff7b72;font-size:16px">${remSeconds}</strong> วินาที
             </p>
             <div style="display:flex;gap:8px;flex-wrap:wrap">
-              <button type="button" class="apex-sso-btn" id="btnExtendIdleSession" style="flex:1">✅ ขยายเวลาใช้งานต่อ</button>
-              <button type="button" class="apex-login-submit" id="btnLogoutNowIdle" style="flex:1;margin-top:0">🚪 ออกจากระบบทันที</button>
+              <button type="button" class="apex-login-submit" id="btnExtendIdleSession" style="flex:1;margin-top:0">✅ ขยายเวลาใช้งานต่อ</button>
+              <button type="button" class="apex-sso-btn" id="btnLogoutNowIdle" style="flex:1">🚪 ออกจากระบบทันที</button>
             </div>
           </div>
         `;
