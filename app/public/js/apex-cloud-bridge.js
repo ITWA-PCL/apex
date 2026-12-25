@@ -173,6 +173,7 @@
         loadCollectionsIntoMemory(data.collections || {});
         window.__APEX_USER__ = currentUser;
         window.__APEX_SYSTEM__ = systemConfig;
+        window.__APEX_REFRESH_COLLECTION__ = refreshCollectionFromServer;
         connectRealTimeEvents();
         return true;
       } catch (err) {

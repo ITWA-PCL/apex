@@ -142,32 +142,6 @@
         border-color: rgba(88,166,255,.65);
         color: #ffffff;
       }
-      .apex-login-link-row {
-        margin-top: 12px;
-        font-size: 12.5px;
-        color: #8b9bb0;
-        text-align: center;
-        line-height: 1.5;
-        display: flex;
-        align-items: center;
-        justify-content: center;
-        gap: 6px;
-        flex-wrap: wrap;
-      }
-      .apex-login-link-btn {
-        background: transparent;
-        border: none;
-        padding: 0;
-        color: #58a6ff;
-        font-weight: 600;
-        font-size: 12.5px;
-        cursor: pointer;
-        text-decoration: underline;
-        text-underline-offset: 2px;
-      }
-      .apex-login-link-btn:hover {
-        color: #a5d6ff;
-      }
       .apex-login-divider {
         display: flex;
         align-items: center;
@@ -702,11 +676,6 @@
           </button>
         </form>
 
-        <div class="apex-login-link-row">
-          <span>ได้รับรหัสเชิญเข้าใช้งานครั้งแรก?</span>
-          <button type="button" class="apex-login-link-btn" id="btnOpenFirstTimeRegister">ลงทะเบียนตั้งรหัสผ่าน</button>
-        </div>
-
         ${
           showSso
             ? `<div class="apex-sso-mobile">
@@ -719,8 +688,7 @@
         }
 
         <div class="apex-login-foot">
-          <span>Window Asia · APEX</span>
-          <span>DB: ${sessionInfo?.database_mode === 'postgresql' ? 'PostgreSQL 16' : 'Local Store'}</span>
+          <span>Window Asia Public Co., Ltd. · APEX</span>
         </div>
       </div>
     `;
@@ -733,11 +701,6 @@
           ? '/api/auth/sso/login?prompt=login&reason=idle_timeout'
           : '/api/auth/sso/login';
       });
-    });
-
-    overlay.querySelector('#btnOpenFirstTimeRegister')?.addEventListener('click', () => {
-      const currentId = overlay.querySelector('#username')?.value || '';
-      renderFirstTimeRegistrationModal({ username: currentId });
     });
 
     overlay.querySelector('#apexLocalLoginForm')?.addEventListener('submit', async e => {
@@ -784,7 +747,8 @@
             }
             renderFirstTimeRegistrationModal({
               username: out.username || usernameVal,
-              notice: out.message
+              token: /^\d{6}$/.test(password.trim()) ? password.trim() : '',
+              notice: 'บัญชีนี้เข้าใช้งานครั้งแรก กรุณากรอกรหัส OTP ที่ได้รับและตั้งรหัสผ่านใหม่เพื่อเข้าสู่ระบบ'
             });
             return;
           }
@@ -916,7 +880,7 @@
         <div class="apex-modal-head" style="margin-bottom:8px">
           <div style="display:flex;align-items:center;gap:8px">
             <span style="font-size:22px">📝</span>
-            <h2 style="font-size:16px;font-weight:700;margin:0;color:#f0f6fc">ลงทะเบียนเข้าใช้งานครั้งแรก &amp; ตั้งรหัสผ่าน</h2>
+            <h2 style="font-size:16px;font-weight:700;margin:0;color:#f0f6fc">ตั้งรหัสผ่านเข้าใช้งานครั้งแรก</h2>
           </div>
           <button type="button" class="apex-modal-close" id="btnCloseRegModal" aria-label="ปิด">✕ ปิด</button>
         </div>
@@ -1119,17 +1083,9 @@
           </div>
         </div>
 
-        <div style="background:#070d16;border:1px solid #1c2a3d;border-radius:10px;padding:10px 12px;margin-bottom:12px">
-          <div style="font-size:12px;font-weight:600;color:#f0f6fc;margin-bottom:6px">ขั้นที่ 2: หรือคัดลอก Secret Key ไปกรอกด้วยตนเอง</div>
-          <div style="display:flex;gap:6px">
-            <input type="text" readonly value="${esc(manualSecret)}" style="flex:1;padding:6px 8px;border-radius:6px;border:1px solid #2b3b54;background:#0b111b;color:#f0f6fc;font-family:monospace;font-size:12.5px">
-            <button type="button" class="btn sm" id="btnCopyFirstTotpKey">📋 คัดลอก</button>
-          </div>
-        </div>
-
         <form id="apexFirstTotpForm">
           <label class="apex-login-field">
-            <span>ขั้นที่ 3: กรอกรหัส 6 หลักจากแอป Authenticator *</span>
+            <span>ขั้นที่ 2: กรอกรหัส 6 หลักจากแอป Authenticator *</span>
             <input type="text" id="apexFirstTotpCode" maxlength="6" inputmode="numeric" autocomplete="one-time-code" required placeholder="000000" style="text-align:center;font-size:20px;letter-spacing:6px">
           </label>
           ${
@@ -1168,15 +1124,6 @@
 
     remChk?.addEventListener('change', () => {
       if (daysRow) daysRow.style.display = remChk.checked ? 'flex' : 'none';
-    });
-
-    modal.querySelector('#btnCopyFirstTotpKey')?.addEventListener('click', async () => {
-      try {
-        await navigator.clipboard.writeText(manualSecret.replace(/\s+/g, ''));
-        errBox.hidden = true;
-        noticeBox.textContent = 'คัดลอก Secret Key แล้ว';
-        noticeBox.hidden = false;
-      } catch (_) {}
     });
 
     modal.querySelector('#btnCancelFirstTotp')?.addEventListener('click', () => {
@@ -1613,24 +1560,11 @@
             ${out.qr_svg}
             <div style="font-size:11.5px;text-align:center">สแกนด้วย Google Authenticator หรือ Microsoft Authenticator</div>
           </div>
-          <div style="margin-top:8px;font-size:12px">
-            <div style="color:#8b9bb0;margin-bottom:4px">หรือกรอก Secret Key ด้วยตนเอง:</div>
-            <div style="display:flex;gap:6px">
-              <input type="text" readonly value="${esc(out.manual_secret)}" style="flex:1;padding:6px 8px;border-radius:6px;border:1px solid #2b3b54;background:#0b111b;color:#f0f6fc;font-family:monospace">
-              <button type="button" class="btn sm" id="btnCopyTotpKey">📋 คัดลอก</button>
-            </div>
-          </div>
           <div style="display:flex;gap:8px;margin-top:10px">
             <input type="text" id="inpConfirmTotpCode" maxlength="6" inputmode="numeric" placeholder="กรอกรหัส 6 หลักเพื่อยืนยัน" style="flex:1;padding:8px 10px;border-radius:8px;border:1px solid #2b3b54;background:#0b111b;color:#f0f6fc;text-align:center;letter-spacing:4px">
             <button type="button" class="btn sm primary" id="btnConfirmTotpSetup">ยืนยันผูก TOTP</button>
           </div>
         `;
-        box.querySelector('#btnCopyTotpKey')?.addEventListener('click', async () => {
-          try {
-            await navigator.clipboard.writeText(out.manual_secret.replace(/\s+/g, ''));
-            showOk('คัดลอก Secret Key แล้ว');
-          } catch (_) {}
-        });
         box.querySelector('#btnConfirmTotpSetup')?.addEventListener('click', async () => {
           const code = box.querySelector('#inpConfirmTotpCode')?.value?.trim() || '';
           const vr = await fetch('/api/auth/totp/verify-setup', {
@@ -1694,7 +1628,9 @@
 
     const titleText = isForced ? 'จำเป็นต้องเปลี่ยนรหัสผ่านใหม่' : 'เปลี่ยนรหัสผ่านบัญชีผู้ใช้';
     const descText = isForced
-      ? `บัญชีท้องถิ่น (${esc(user?.name || user?.username || user?.id || 'Local User')}) ถึงกำหนดเปลี่ยนรหัสผ่านตามรอบความปลอดภัย 90 วัน (ISO 27001) กรุณาตั้งรหัสผ่านใหม่เพื่อเข้าใช้งาน`
+      ? Number(daysLeft) > 0
+        ? `การเข้าใช้งานครั้งแรก (หรือรหัสผ่านถูกรีเซ็ต) — กรุณาตั้งรหัสผ่านใหม่สำหรับบัญชี ${esc(user?.name || user?.username || user?.id || 'Local User')} เพื่อความปลอดภัยก่อนเข้าใช้งาน`
+        : `บัญชีท้องถิ่น (${esc(user?.name || user?.username || user?.id || 'Local User')}) ถึงกำหนดเปลี่ยนรหัสผ่านตามรอบความปลอดภัย 90 วัน (ISO 27001) กรุณาตั้งรหัสผ่านใหม่เพื่อเข้าใช้งาน`
       : `บัญชี ${esc(user?.name || user?.username || user?.id || '')} — รหัสผ่านใหม่จะมีผลบังคับใช้นาน 90 วันตามมาตรฐานความปลอดภัย`;
 
     modal.innerHTML = `
@@ -1903,23 +1839,20 @@
     const topbar = document.getElementById('apex-topbar');
     if (!topbar) return;
     const u = sessionInfo?.user || window.__APEX_USER__ || { name: 'ผู้ดูแลระบบ', role: 'admin', email: 'admin@windowasia.com' };
+    const isAdmin = isStrictAdminUser(u);
     const dbMode = sessionInfo?.database_mode === 'postgresql' ? 'PostgreSQL 16 (ออนไลน์)' : 'Local Fallback';
     const isLocalAuth = u.use_ad_auth === false || isPrimaryAdmin(u);
 
     topbar.innerHTML = `
       <div class="apex-topbar-left">
-        <span class="pill acc">👤 ${esc(u.name || 'ผู้ดูแลระบบ')}</span>
-        ${u.username ? `<span class="sub mono">@${esc(u.username)}</span>` : ''}
-        <span class="pill">${esc(ROLE_TH[u.role] || u.role)}</span>
         <span class="pill">${isLocalAuth ? '🔑 Local' : '🔐 AD SSO'}</span>
         ${u.account_expires_at ? `<span class="pill warn" style="font-size:11.5px">⏳ หมดอายุ ${new Date(u.account_expires_at).toLocaleDateString('th-TH')}</span>` : ''}
-        ${u.email ? `<span class="sub mono">${esc(u.email)}</span>` : ''}
-        <span class="pill good" style="font-size:11.5px">🗄️ ${dbMode}</span>
+        ${isAdmin && sessionInfo?.database_mode ? `<span class="pill good" style="font-size:11.5px">🗄️ ${dbMode}</span>` : ''}
       </div>
       <div class="apex-topbar-right">
         ${isLocalAuth ? '<button type="button" class="btn sm" id="btnTopSecurity2fa">🛡️ 2FA &amp; อุปกรณ์</button>' : ''}
         ${isLocalAuth ? '<button type="button" class="btn sm" id="btnTopChangePassword">🔑 เปลี่ยนรหัสผ่าน</button>' : ''}
-        ${isStrictAdminUser(u) ? '<button type="button" class="btn sm primary" id="btnTopOpenSettings">⚙️ ตั้งค่าระบบ & SSO</button>' : ''}
+        ${isAdmin ? '<button type="button" class="btn sm primary" id="btnTopOpenSettings">⚙️ ตั้งค่าระบบ & SSO</button>' : ''}
         <button type="button" class="btn sm" id="btnTopLogout">🚪 ออกจากระบบ (Logout)</button>
       </div>
     `;
@@ -2766,6 +2699,75 @@
     } catch (_) {}
   }
 
+  function initExternalUserDeleteControls() {
+    if (!isStrictAdminUser(sessionInfo?.user)) return;
+    const container = document.getElementById('v-users');
+    if (!container || container.dataset.apexExtDelInit === '1') return;
+    container.dataset.apexExtDelInit = '1';
+
+    function injectExternalDeleteButtons() {
+      const extTabActive = Boolean(container.querySelector('[data-ukind="external"][aria-pressed="true"]'));
+      if (!extTabActive) return;
+      container.querySelectorAll('table tbody tr').forEach(tr => {
+        const editBtn = tr.querySelector('[data-uopen]');
+        if (!editBtn) return;
+        const uid = editBtn.getAttribute('data-uopen');
+        if (!uid || uid === 'new' || isPrimaryAdmin(uid)) return;
+        const actionCell = editBtn.closest('td');
+        if (!actionCell || actionCell.querySelector('[data-udel-ext]')) return;
+        const delBtn = document.createElement('button');
+        delBtn.type = 'button';
+        delBtn.className = 'btn sm danger';
+        delBtn.setAttribute('data-udel-ext', uid);
+        delBtn.title = 'ลบบัญชีภายนอก (เฉพาะบัญชีที่ไม่ Active กับโครงการแล้ว · เก็บประวัติธุรกรรมไว้เป็นหลักฐานทั้งหมด)';
+        delBtn.textContent = '🗑️ ลบ';
+        actionCell.appendChild(delBtn);
+      });
+    }
+
+    const obs = new MutationObserver(() => injectExternalDeleteButtons());
+    obs.observe(container, { childList: true, subtree: true });
+    injectExternalDeleteButtons();
+
+    container.addEventListener('click', async e => {
+      const delBtn = e.target.closest('[data-udel-ext]');
+      if (!delBtn) return;
+      const uid = delBtn.getAttribute('data-udel-ext');
+      if (!uid) return;
+      const ok = window.confirm(
+        `ยืนยันลบบัญชีผู้ใช้งานภายนอก "${uid}" ใช่หรือไม่?\n\n` +
+        `• ระบบจะอนุญาตให้ลบเฉพาะบัญชีที่ไม่ Active กับโครงการที่กำลังดำเนินการแล้วเท่านั้น\n` +
+        `• ประวัติธุรกรรมและ Audit Log เดิมทั้งหมดของบัญชีนี้จะยังคงถูกเก็บไว้เป็นหลักฐานในระบบครบถ้วน`
+      );
+      if (!ok) return;
+      delBtn.disabled = true;
+      try {
+        const res = await fetch(`/api/v1/users/${encodeURIComponent(uid)}`, { method: 'DELETE' });
+        const out = await res.json().catch(() => ({}));
+        if (!res.ok) {
+          const msg = out.message || 'ไม่สามารถลบบัญชีภายนอกได้';
+          if (typeof window.toast === 'function') window.toast(msg);
+          else window.alert(msg);
+          return;
+        }
+        const msg = out.message || 'ลบบัญชีภายนอกเรียบร้อยแล้ว (เก็บประวัติธุรกรรมไว้เป็นหลักฐานครบถ้วน)';
+        if (typeof window.toast === 'function') window.toast(msg);
+        else window.alert(msg);
+        if (typeof window.__APEX_REFRESH_COLLECTION__ === 'function') {
+          await window.__APEX_REFRESH_COLLECTION__('users');
+        } else {
+          window.location.reload();
+        }
+      } catch (_) {
+        const msg = 'เกิดข้อผิดพลาดในการเชื่อมต่อเซิร์ฟเวอร์';
+        if (typeof window.toast === 'function') window.toast(msg);
+        else window.alert(msg);
+      } finally {
+        delBtn.disabled = false;
+      }
+    });
+  }
+
   window.addEventListener('DOMContentLoaded', async () => {
     const searchParams = new URLSearchParams(window.location.search || '');
     if (
@@ -2780,6 +2782,7 @@
     await fetchSessionInfo();
     renderLoginOverlay();
     injectSidebarAndTopBar();
+    initExternalUserDeleteControls();
     initCopilotWidget();
     initIdleTimeoutWatcher();
     const urlParams = new URLSearchParams(window.location.search || '');

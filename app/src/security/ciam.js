@@ -949,6 +949,11 @@ router.get('/api/auth/session', async (req, res) => {
   try {
     const s = await db.getSystemSettings();
     const isAuthenticated = Boolean(req.apexAuthenticated && req.apexUser);
+    const isAdminSession =
+      isAuthenticated &&
+      ['admin', 'super_admin'].includes(String(req.apexUser?.role || '').toLowerCase()) &&
+      Array.isArray(req.apexUser?.permissions) &&
+      req.apexUser.permissions.includes('users');
 
     res.json({
       authenticated: isAuthenticated,
@@ -962,7 +967,9 @@ router.get('/api/auth/session', async (req, res) => {
       trusted_device_enabled: s.trusted_device_enabled === 'true',
       trusted_device_days: clampTrustDays(s.trusted_device_days, 14),
       framework_version: CIAM_FRAMEWORK_VERSION,
-      database_mode: db.isUsingPostgres() ? 'postgresql' : 'local-fallback',
+      ...(isAdminSession
+        ? { database_mode: db.isUsingPostgres() ? 'postgresql' : 'local-fallback' }
+        : {}),
       user: isAuthenticated ? req.apexUser : null
     });
   } catch (err) {
@@ -2692,6 +2699,232 @@ router.post('/api/v1/users/:id/revoke-trusted-devices', async (req, res) => {
     res.status(500).json({ error: 'revoke_user_devices_error', message: err.message });
   }
 });
+
+async function findActiveProjectsForUser(userRecord) {
+  const projects = await db.getCollection('projects');
+  const openings = await db.getCollection('openings');
+
+  function isProjectDone(code) {
+    const proj = projects.find(p => p && (p.id === code || p.code === code));
+    const projOpenings = openings.filter(o => o && o.project === code);
+    if (!proj && projOpenings.length === 0) return true;
+    if (proj?.closedAt) return true;
+    if (projOpenings.length > 0 && projOpenings.every(o => Number(o.stage || 0) >= 7)) return true;
+    return false;
+  }
+
+  let candidateCodes = [];
+  if (userRecord.projects === 'all') {
+    const codeSet = new Set();
+    for (const p of projects) {
+      const c = String(p?.id || p?.code || '').trim();
+      if (c) codeSet.add(c);
+    }
+    for (const o of openings) {
+      const c = String(o?.project || '').trim();
+      if (c) codeSet.add(c);
+    }
+    candidateCodes = Array.from(codeSet);
+  } else if (Array.isArray(userRecord.projects)) {
+    candidateCodes = Array.from(
+      new Set(userRecord.projects.map(c => String(c || '').trim()).filter(Boolean))
+    );
+  }
+
+  return candidateCodes.filter(code => !isProjectDone(code));
+}
+
+async function summarizeUserBusinessTransactions(userRecord) {
+  const keys = new Set(
+    [userRecord.id, userRecord.uid, userRecord.username, userRecord.email, userRecord.name]
+      .filter(Boolean)
+      .map(v => String(v).trim().toLowerCase())
+  );
+  if (keys.size === 0) return { totalCount: 0, collections: {} };
+
+  const scanCols = [
+    'openings',
+    'ncrs',
+    'claims',
+    'dailies',
+    'issues',
+    'timesheets',
+    'handovers',
+    'drawings',
+    'engagements',
+    'bids',
+    'cinvoices',
+    'labor'
+  ];
+  const actorFields = [
+    'updatedBy',
+    'createdBy',
+    'openedBy',
+    'closedBy',
+    'by',
+    'submittedBy',
+    'owner',
+    'signer'
+  ];
+  const collections = {};
+  let totalCount = 0;
+
+  for (const col of scanCols) {
+    const docs = await db.getCollection(col);
+    let colCount = 0;
+    for (const doc of docs) {
+      if (!doc || typeof doc !== 'object') continue;
+      let matched = actorFields.some(f => {
+        const val = doc[f];
+        return val && keys.has(String(val).trim().toLowerCase());
+      });
+      if (!matched && Array.isArray(doc.history)) {
+        matched = doc.history.some(h => h?.by && keys.has(String(h.by).trim().toLowerCase()));
+      }
+      if (matched) colCount += 1;
+    }
+    if (colCount > 0) {
+      collections[col] = colCount;
+      totalCount += colCount;
+    }
+  }
+
+  return { totalCount, collections };
+}
+
+async function handleDeleteExternalUser(req, res) {
+  try {
+    const user = req.apexUser;
+    const isStrictNonImpersonatingAdmin = Boolean(
+      req.apexAuthenticated &&
+        user &&
+        ['admin', 'super_admin'].includes(String(user.role || '').toLowerCase()) &&
+        Array.isArray(user.permissions) &&
+        user.permissions.includes('users') &&
+        user.id === (user.realUserId || user.id)
+    );
+    if (!isStrictNonImpersonatingAdmin) {
+      return res.status(403).json({
+        error: 'forbidden',
+        message: 'เฉพาะผู้ดูแลระบบ (Admin) ที่มีสิทธิ์จัดการผู้ใช้เท่านั้นที่สามารถลบบัญชีภายนอกได้'
+      });
+    }
+
+    const rawId = String(req.params.id || '').trim();
+    const users = await db.getCollection('users');
+    const target = users.find(u => u && u.id === rawId) || findUserFlexible(users, rawId);
+    if (!target) {
+      return res.status(404).json({ error: 'user_not_found', message: 'ไม่พบบัญชีผู้ใช้งานที่ต้องการลบ' });
+    }
+    if (isPrimaryAdminUser(target)) {
+      return res.status(403).json({
+        error: 'forbidden',
+        message: 'ไม่อนุญาตให้ลบบัญชีผู้ดูแลระบบหลัก (admin)'
+      });
+    }
+    if (target.id === user.id) {
+      return res.status(403).json({
+        error: 'forbidden',
+        message: 'ไม่สามารถลบบัญชีที่กำลังเข้าใช้งานอยู่ได้'
+      });
+    }
+    if (target.is_status_locked === true) {
+      return res.status(409).json({
+        error: 'status_locked',
+        message: 'บัญชีนี้ถูกจัดการและล็อกสถานะโดย Central IAM (CIAM) ไม่สามารถลบจากฝั่ง Spoke ได้'
+      });
+    }
+    if (!isExternalAccount(target)) {
+      return res.status(403).json({
+        error: 'external_account_only',
+        message: 'รองรับการลบเฉพาะบัญชีผู้ใช้งานภายนอก (External Account) เท่านั้น บัญชีพนักงานภายในให้ใช้วิธีระงับการใช้งานแทน'
+      });
+    }
+
+    const activeProjects = await findActiveProjectsForUser(target);
+    const accountStillActive =
+      target.active !== false && target.is_active !== false && !isAccountExpired(target);
+    if (accountStillActive && activeProjects.length > 0) {
+      return res.status(409).json({
+        error: 'active_project_linked',
+        active_projects: activeProjects,
+        message: `ไม่สามารถลบบัญชีภายนอกนี้ได้ เนื่องจากบัญชียัง Active กับโครงการที่กำลังดำเนินการ: ${activeProjects.join(', ')} (กรุณาระงับบัญชีหรือรอปิดโครงการก่อน)`
+      });
+    }
+
+    // Preserve all historical audit logs and business transactions as evidence (never delete them)
+    const auditCount = await db.countUserAuditLogs(
+      [target.id, target.uid, target.username, target.email],
+      [`users/${target.id}`]
+    );
+    const bizEvidence = await summarizeUserBusinessTransactions(target);
+
+    // Revoke all trusted devices without suppressing persistence errors.
+    await db.deleteUserTrustedDevices([target.id, target.uid, target.username, target.external_id, target.email]);
+    await revokeUserSessions(target);
+
+    const deletedAccountSnapshot = {
+      id: target.id,
+      uid: target.uid || target.id,
+      username: target.username || target.id,
+      name: target.name || '',
+      email: target.email || '',
+      phone: target.phone || '',
+      company: target.company || '',
+      ext_type: target.extType || target.ext_type || '',
+      role: target.role || '',
+      kind: target.kind || 'external',
+      team: target.team || '',
+      projects: target.projects ?? [],
+      active_before_delete: target.active !== false && target.is_active !== false,
+      account_expires_at: target.account_expires_at || null,
+      created_at: target.createdAt || target.created_at || null,
+      last_login_at: target.last_login_at || target.lastSeen || null
+    };
+
+    const deletionEligibility =
+      activeProjects.length === 0
+        ? 'no_active_projects'
+        : target.active === false || target.is_active === false
+          ? 'account_suspended'
+          : 'account_expired';
+
+    const deleted = await db.deleteExternalUserWithAudit(target, {
+      eventCode: 'USER-DELETE',
+      actorId: user.id,
+      actorEmail: user.email || '',
+      actorRole: user.role,
+      ipAddress: getClientIp(req),
+      targetResource: `users/${target.id}`,
+      details: {
+        action: 'delete_external_account',
+        evidence_preserved: true,
+        historical_audit_log_count: auditCount,
+        historical_business_tx_count: bizEvidence.totalCount,
+        historical_business_collections: bizEvidence.collections,
+        deletion_eligibility: deletionEligibility,
+        deleted_account_snapshot: deletedAccountSnapshot
+      }
+    });
+    if (!deleted) {
+      return res.status(409).json({ error: 'account_changed', message: 'ข้อมูลบัญชีมีการเปลี่ยนแปลง กรุณาตรวจสอบแล้วลองใหม่' });
+    }
+
+    res.json({
+      status: 'ok',
+      id: target.id,
+      evidence_preserved: true,
+      historical_audit_log_count: auditCount,
+      historical_business_tx_count: bizEvidence.totalCount,
+      message: `ลบบัญชีภายนอก ${target.name || target.id} เรียบร้อยแล้ว (เก็บประวัติธุรกรรม ${auditCount + bizEvidence.totalCount} รายการไว้เป็นหลักฐานในระบบแล้ว)`
+    });
+  } catch (err) {
+    res.status(500).json({ error: 'delete_external_user_error', message: err.message });
+  }
+}
+
+router.delete('/api/v1/users/:id', handleDeleteExternalUser);
+router.delete('/api/v1/db/users/:id', handleDeleteExternalUser);
 
 /**
  * Admin Endpoint: Generate & Dispatch First-Time Registration Invite + OTP for Non-AD User
