@@ -2406,6 +2406,9 @@ router.post('/api/auth/totp/verify-setup', async (req, res) => {
       });
     }
 
+    // Do not activate the new TOTP secret if revocation fails.
+    await db.deleteUserTrustedDevices([userRecord.id, userRecord.uid, userRecord.username, userRecord.email]);
+
     const nowIso = new Date().toISOString();
     await db.updateDoc(
       'users',
@@ -2422,7 +2425,6 @@ router.post('/api/auth/totp/verify-setup', async (req, res) => {
       userRecord.id
     );
 
-    await db.deleteUserTrustedDevices([userRecord.id, userRecord.uid, userRecord.username, userRecord.email]).catch(() => {});
     res.setHeader('Set-Cookie', clearTrustedDeviceCookie(req));
 
     await db.insertAuditLog({
