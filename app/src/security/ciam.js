@@ -2859,7 +2859,9 @@ async function handleDeleteExternalUser(req, res) {
     );
     const bizEvidence = await summarizeUserBusinessTransactions(target);
 
-    await revokeUserSessions(target, { includeTrustedDevices: true });
+    // Revoke all trusted devices without suppressing persistence errors.
+    await db.deleteUserTrustedDevices([target.id, target.uid, target.username, target.external_id, target.email]);
+    await revokeUserSessions(target);
 
     const deletedAccountSnapshot = {
       id: target.id,
@@ -2887,9 +2889,7 @@ async function handleDeleteExternalUser(req, res) {
           ? 'account_suspended'
           : 'account_expired';
 
-    await db.deleteDoc('users', target.id);
-
-    await db.insertAuditLog({
+    const deleted = await db.deleteExternalUserWithAudit(target, {
       eventCode: 'USER-DELETE',
       actorId: user.id,
       actorEmail: user.email || '',
@@ -2906,6 +2906,9 @@ async function handleDeleteExternalUser(req, res) {
         deleted_account_snapshot: deletedAccountSnapshot
       }
     });
+    if (!deleted) {
+      return res.status(409).json({ error: 'account_changed', message: 'ข้อมูลบัญชีมีการเปลี่ยนแปลง กรุณาตรวจสอบแล้วลองใหม่' });
+    }
 
     res.json({
       status: 'ok',
